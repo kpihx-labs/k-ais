@@ -212,6 +212,10 @@ def test_scan_options_degrades_gracefully_without_backends(monkeypatch: pytest.M
     schema = scan_options()
     assert schema["stt"]["engines"] == []
     assert schema["stt"]["models"] == []
+    assert schema["stt"]["languages"] == []
+    assert schema["stt"]["supports"] == {"model": False, "language": False}
+    assert schema["image"]["supports"]["width"] is False
+    assert schema["tts"]["supports"]["rate"] is False
     assert schema["tts"]["voices"]  # curated fallback
     assert schema["ocr"]["languages"] == []
     assert schema["image"]["models"] == []

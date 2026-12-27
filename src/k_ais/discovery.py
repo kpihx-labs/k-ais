@@ -194,13 +194,15 @@ def _stt_schema(
         "engines": engines,
         "models": [],
         "default_model": None,
-        "languages": ["auto", "en", "fr"],
-        "supports": {"model": True, "language": True},
+        "languages": [],
+        "supports": {"model": False, "language": False},
         "source": None,
     }
     info = tools["stt"].get("hex")
     if not info or not info["available"] or not info["path"]:
         return schema
+    schema["languages"] = ["auto", "en", "fr"]
+    schema["supports"] = {"model": True, "language": True}
 
     path = str(info["path"])
     help_text = _probe([path, "transcribe", "--help"])
@@ -282,12 +284,13 @@ def _tts_schema(
     tools: Mapping[str, Any],
 ) -> dict[str, Any]:
     info = tools["tts"].get("edge-tts", {})
-    help_text = _probe([info["path"], "--help"]) if info.get("available") and info.get("path") else ""
+    edge_available = bool(info.get("available") and info.get("path"))
+    help_text = _probe([info["path"], "--help"]) if edge_available else ""
     parsed_help = _is_help(help_text)
     supports = {
-        "voice": True,
-        "rate": ("--rate" in help_text) if parsed_help else True,
-        "pitch": ("--pitch" in help_text) if parsed_help else True,
+        "voice": edge_available,
+        "rate": edge_available and (("--rate" in help_text) if parsed_help else True),
+        "pitch": edge_available and (("--pitch" in help_text) if parsed_help else True),
     }
     voices: list[dict[str, Any]] = []
     source = "curated"
@@ -377,7 +380,10 @@ def _image_schema(
         help_text = _probe([info["path"], "--help"])
     flags = ("model", "workflow", "width", "height", "steps", "cfg", "seed", "sampler", "scheduler")
     parsed_help = _is_help(help_text)
-    supports = {flag: (f"--{flag}" in help_text) if parsed_help else True for flag in flags}
+    supports = {
+        flag: available and ((f"--{flag}" in help_text) if parsed_help else True)
+        for flag in flags
+    }
     width = _default_int(help_text, "width", 512)
     height = _default_int(help_text, "height", 512)
     steps = _default_int(help_text, "steps", 20)
