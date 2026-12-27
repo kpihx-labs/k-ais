@@ -55,7 +55,7 @@ class ProcessRecorder:
         self.active = 0
         self.max_active = 0
 
-    async def run_process(self, cmd, *, input_bytes=None, timeout=300.0):
+    async def run_process(self, cmd, *, input_bytes=None, timeout=300.0, request=None):
         self.active += 1
         self.max_active = max(self.max_active, self.active)
         await asyncio.sleep(0)  # yield so overlapping tasks would be observable
@@ -302,7 +302,7 @@ def test_ocr_auto_tesseract_and_docling_fallback(monkeypatch: pytest.MonkeyPatch
 
     client, rec = make_client(monkeypatch, {"docling"}, ProcessRecorder())
     # Fake docling writes the converted text file.
-    async def docling_process(cmd, *, input_bytes=None, timeout=300.0):
+    async def docling_process(cmd, *, input_bytes=None, timeout=300.0, request=None):
         out_dir = Path(cmd[cmd.index("--output") + 1])
         (out_dir / f"{Path(cmd[2]).stem}.txt").write_text("Docling text", encoding="utf-8")
         rec.calls.append((list(cmd), input_bytes, timeout))
@@ -404,7 +404,7 @@ def test_unavailable_backend_and_failure_responses(monkeypatch: pytest.MonkeyPat
 
     client, _ = make_client(monkeypatch, {"uncanny"})
 
-    async def failing(cmd, *, input_bytes=None, timeout=300.0):
+    async def failing(cmd, *, input_bytes=None, timeout=300.0, request=None):
         raise BackendExecutionError("token=should-be-redacted: backend exploded")
 
     monkeypatch.setattr(server, "run_process", failing)

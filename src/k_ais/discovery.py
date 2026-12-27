@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from k_ais import capabilities
 
@@ -297,7 +297,7 @@ CAPABILITY_GUIDANCE: dict[str, dict[str, Any]] = {
         "tips": [
             "backend=auto prefers nobg, then bgone, then rembg; the X-Backend response header names the engine that ran.",
             "Only options advertised in backends[i].supports are forwarded to the selected CLI.",
-            "Pass device (from schema.devices) to nobg when CPU/XPU/CUDA selection matters.",
+            "device=auto (the default) lets nobg pick the fastest available accelerator (XPU/CUDA) and never forces CPU; pass an explicit device only to override it.",
         ],
     },
 }
@@ -908,6 +908,14 @@ def _nobg_backend_supports(
     return {param: bool(defaults.get(param, False)) for param in _NOBG_PARAM_FLAGS}
 
 
+def _order_devices(devices: Sequence[str]) -> list[str]:
+    """Put 'auto' first, then accelerators before CPU, preserving discovered members."""
+    priority = ("auto", "xpu", "cuda", "cpu")
+    ordered = [d for d in priority if d in devices]
+    ordered.extend(d for d in devices if d not in ordered)
+    return ordered
+
+
 def _nobg_schema(
     environment: Mapping[str, str],
     search_path: str,
@@ -925,8 +933,9 @@ def _nobg_schema(
                 device = _safe_token(part.strip().lower())
                 if device and device not in devices:
                     devices.append(device)
+        devices = _order_devices(devices)
     else:
-        devices = ["auto", "cpu", "cuda", "xpu"]
+        devices = ["auto", "xpu", "cuda", "cpu"]
     supports_model = _flag_present(help_text, "--model") if parsed_help else False
     models: list[str] = []
     if supports_model:

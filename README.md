@@ -94,7 +94,7 @@ Install the backends you want separately and make sure their executables are on 
 | `detect` | installed detector binaries | `guidance`, `backends` (`auto` plus installed detectors) with `id`, `label`, `description`, `when_to_use`, `limitations`, `speed_hint` |
 | `pdf` | derived binary capability flags | `guidance`, `extract_modes` (`fast`, `ocr`, `rich`), `mode_metadata`, `audit`, `audit_metadata`, `pages_pattern` |
 | `video` | cached Whisper `*.pt` files in `XDG_DATA_HOME/whisper/models/pytorch` or `XDG_CACHE_HOME/whisper` | `guidance`, `asr_models` (`whisper_turbo`, `whisper_small`, `whisper_tiny`, …), `asr_model_metadata`, `default_asr_model`, `sampling_modes` (`scene`, `fixed`), `sampling_mode_metadata`, `ocr_keyframes` |
-| `nobg` | `nobg remove --help`, `bgone --help`, `rembg i --help` | `guidance`, legacy `devices` (`auto`, `cpu`, `cuda`, `xpu`), `default_device`, `models`, `supports`; plus `backends` (`id`, `label`, `description`, `when_to_use`, `limitations`, `speed_hint`, `available`, `supports`) and `default_backend` |
+| `nobg` | `nobg remove --help`, `bgone --help`, `rembg i --help` | `guidance`, legacy `devices` (`auto` first, then accelerators before CPU), `default_device` (`auto`), `models`, `supports`; plus `backends` (`id`, `label`, `description`, `when_to_use`, `limitations`, `speed_hint`, `available`, `supports`) and `default_backend` |
 
 ## CLI
 
@@ -135,11 +135,12 @@ curl -s -X POST http://127.0.0.1:11440/capabilities/refresh
 | `POST /image/edit` | multipart `file` (source image) + `prompt`, optional `negative`, `denoise`, `steps`, `cfg`, `seed`, `sampler`, `scheduler`, `model`, `timeout` | `image/png` |
 | `POST /pdf/extract` | multipart `file` (PDF), `mode=fast\|rich\|ocr`, optional `pages` (`2` or `1-4`) | JSON: `metadata`, `text` (fast/ocr) or `markdown`, `tables`, `json_summary`, `image_count`, `job_id`, `archive_url` (rich) |
 | `POST /pdf/audit` | multipart `file` (PDF) | JSON: `page_count`, `metadata`, `font_count`, `fonts`, `classification`, `is_scanned`, `chars_per_page` |
-| `POST /video/digest` | multipart `file` (video), `sampling_mode=scene\|fixed`, `ocr_keyframes=true\|false`, `asr_model=whisper_turbo` | `202 Accepted`: `{"job_id", "status": "queued", "poll_url": "/jobs/<id>"}` |
-| `GET /jobs/{job_id}` | — | JSON: `status` (`queued\|running\|completed\|failed`), `progress`, `elapsed_s`, `result` (`markdown`, `transcript`, `keyframe_count`, `error`, `archive_url`) |
+| `POST /video/digest` | multipart `file` (video), `sampling_mode=scene\|fixed`, `ocr_keyframes=true\|false`, optional `asr_model` (defaults to the live `schema.video.default_asr_model`) | `202 Accepted`: `{"job_id", "status": "queued", "poll_url": "/jobs/<id>"}` |
+| `GET /jobs/{job_id}` | — | JSON: `status` (`queued\|running\|completed\|failed\|cancelled`), `progress`, `elapsed_s`, `result` (`markdown`, `transcript`, `keyframe_count`, `error`, `archive_url`) |
+| `POST /jobs/{job_id}/cancel` (alias `DELETE /jobs/{job_id}`) | — | `{"job_id", "status": "cancelled"}`; cancels the task, terminates its backend process group and removes partial work files |
 | `GET /jobs/{job_id}/archive` | — | `application/zip` of referenced PNGs/keyframes and Markdown |
 
-`backend` defaults to `"auto"` on endpoints that accept it. An unknown explicit backend returns HTTP 400; an unavailable known backend returns HTTP 503; a failing backend process returns HTTP 502. `lang`, `model`, `language`, `rate`, `pitch`, `device`, `bg_color`, `fg_color`, `bg_threshold`, `fg_threshold`, `strict`, `trim`, `alpha`, `mode`, `pages`, `sampling_mode` and `asr_model` are validated before any backend is invoked. Omitted optional parameters fall back to the live defaults in `schema`; backend-specific options are only forwarded when the selected backend advertises support in `schema.nobg.backends`.
+`backend` defaults to `"auto"` on endpoints that accept it, and `device=auto` (the default on `/nobg`) lets `nobg` auto-detect the fastest available accelerator (XPU/CUDA before CPU) without forcing CPU. Client disconnect or task cancellation terminates the whole backend process group (SIGTERM, 2 s grace, then SIGKILL) so no child process is orphaned. An unknown explicit backend returns HTTP 400; an unavailable known backend returns HTTP 503; a failing backend process returns HTTP 502. `lang`, `model`, `language`, `rate`, `pitch`, `device`, `bg_color`, `fg_color`, `bg_threshold`, `fg_threshold`, `strict`, `trim`, `alpha`, `mode`, `pages`, `sampling_mode` and `asr_model` are validated before any backend is invoked. Omitted optional parameters fall back to the live defaults in `schema`; backend-specific options are only forwarded when the selected backend advertises support in `schema.nobg.backends`.
 
 Examples:
 
@@ -166,9 +167,9 @@ curl -X POST http://127.0.0.1:11440/ocr \
 curl -X POST http://127.0.0.1:11440/nobg \
   -F 'file=@portrait.jpg' -o portrait.png
 
-# Explicit semantic AI matting
+# Explicit semantic AI matting (device=auto picks the best accelerator; omit --device on the CLI)
 curl -X POST http://127.0.0.1:11440/nobg \
-  -F 'file=@portrait.jpg' -F 'backend=nobg' -F 'device=cpu' -o portrait.png
+  -F 'file=@portrait.jpg' -F 'backend=nobg' -F 'device=auto' -o portrait.png
 
 # Explicit fast Rust color unmixing for solid-color graphics
 curl -X POST http://127.0.0.1:11440/nobg \

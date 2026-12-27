@@ -61,7 +61,7 @@ class FakeRunner:
         self.docling_active = 0
         self.max_docling_active = 0
 
-    async def run_process(self, cmd, *, input_bytes=None, timeout=300.0):
+    async def run_process(self, cmd, *, input_bytes=None, timeout=300.0, request=None):
         self.active += 1
         self.max_active = max(self.max_active, self.active)
         cmd = list(cmd)
@@ -360,7 +360,7 @@ def test_video_digest_serializes_docling(env):
 def test_video_digest_failure_and_missing_job(env, monkeypatch: pytest.MonkeyPatch):
     client, _ = env
 
-    async def failing(cmd, *, input_bytes=None, timeout=300.0):
+    async def failing(cmd, *, input_bytes=None, timeout=300.0, request=None):
         raise RuntimeError("token=secret docling exploded")
 
     monkeypatch.setattr(server, "run_process", failing)

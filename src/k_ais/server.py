@@ -6,6 +6,9 @@ import asyncio
 import json
 import os
 import re
+import shutil
+import signal
+import subprocess
 import tempfile
 import time
 from contextlib import asynccontextmanager, suppress
@@ -25,7 +28,7 @@ from k_ais.capabilities import (
     CapabilityRegistry,
     UnsupportedBackendError,
 )
-from k_ais.discovery import OptionsCache
+from k_ais.discovery import ASR_MODEL_IDS, OptionsCache
 from k_ais.jobs import JobStore
 from k_ais.pdf_video import (
     classify_text,
@@ -40,15 +43,7 @@ DEFAULT_EDGE_VOICE = "en-US-EmmaMultilingualNeural"
 _DEFAULT_TIMEOUT = 300.0
 _DOCLING_TIMEOUT = 1800.0
 _OCR_LANG = "eng+fra"
-_ASR_MODELS = (
-    "whisper_turbo",
-    "whisper_tiny",
-    "whisper_base",
-    "whisper_small",
-    "whisper_medium",
-    "whisper_large",
-    "whisper_turbo_native",
-)
+_ASR_MODELS = ASR_MODEL_IDS
 _SENSITIVE_RE = re.compile(
     r"(?i)((?:token|key|secret|password|authorization)[\s:=]+)[^\s,;]+"
 )
@@ -98,6 +93,8 @@ class AppState:
     docling_lock: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
     jobs: JobStore = field(default_factory=JobStore)
     tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    # Active background job workers indexed by job_id for clean cancellation.
+    job_tasks: dict[str, asyncio.Task[Any]] = field(default_factory=dict)
 
 
 def _safe_detail(data: bytes) -> str:
@@ -113,35 +110,127 @@ def _safe_suffix(filename: str | None, fallback: str = ".bin") -> str:
     return f".{cleaned.lstrip('.')}" if cleaned.lstrip(".") else fallback
 
 
+def _process_group_kwargs() -> dict[str, Any]:
+    """Isolate each backend CLI in its own process group for whole-tree cleanup."""
+    if os.name == "posix":
+        return {"start_new_session": True}
+    if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {}
+
+
+async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
+    """Terminate the entire process group: SIGTERM, wait 2s, then SIGKILL."""
+    if proc.returncode is not None:
+        return
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+    else:
+        with suppress(ProcessLookupError, OSError):
+            proc.kill()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+        return
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        pass
+    if os.name == "posix":
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(ProcessLookupError, OSError):
+        proc.kill()
+    with suppress(asyncio.CancelledError):
+        await proc.wait()
+
+
+async def _watch_disconnect(request: Request, event: asyncio.Event) -> None:
+    """Poll request.is_disconnected() roughly every 0.25s until it disconnects."""
+    while True:
+        try:
+            disconnected = await asyncio.wait_for(request.is_disconnected(), timeout=0.25)
+        except asyncio.TimeoutError:
+            continue
+        except (OSError, RuntimeError):
+            return
+        if disconnected:
+            event.set()
+            return
+        await asyncio.sleep(0.25)
+
+
 async def run_process(
     cmd: Sequence[str],
     *,
     input_bytes: bytes | None = None,
     timeout: float = _DEFAULT_TIMEOUT,
+    request: Request | None = None,
 ) -> tuple[bytes, bytes]:
-    """Run a backend CLI without a shell and return (stdout, stderr)."""
+    """Run a backend CLI in its own process group without a shell.
+
+    Client disconnects, task cancellation and timeouts terminate the whole
+    process group (SIGTERM -> 2s -> SIGKILL) so no child keeps burning CPU/GPU.
+    """
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE if input_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_process_group_kwargs(),
         )
     except OSError as exc:
         raise BackendExecutionError(f"Cannot start {cmd[0]}: {exc.strerror or exc}") from exc
 
+    disconnected = asyncio.Event()
+    monitor = (
+        asyncio.create_task(_watch_disconnect(request, disconnected))
+        if request is not None
+        else None
+    )
+    disconnect_wait = asyncio.create_task(disconnected.wait())
+    communicate = asyncio.create_task(proc.communicate(input_bytes))
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(input_bytes), timeout=timeout)
-    except asyncio.TimeoutError as exc:
-        proc.kill()
-        await proc.wait()
-        raise BackendExecutionError(f"{cmd[0]} timed out after {timeout:g}s") from exc
-
-    if proc.returncode != 0:
-        raise BackendExecutionError(
-            f"{cmd[0]} exited with status {proc.returncode}: {_safe_detail(stderr)}"
+        done, _ = await asyncio.wait(
+            [communicate, disconnect_wait],
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
         )
-    return stdout, stderr
+        if communicate not in done:
+            if disconnected.is_set():
+                raise asyncio.CancelledError()
+            raise asyncio.TimeoutError()
+        stdout, stderr = communicate.result()
+        if disconnected.is_set():
+            await _terminate_process_group(proc)
+        if proc.returncode != 0:
+            raise BackendExecutionError(
+                f"{cmd[0]} exited with status {proc.returncode}: {_safe_detail(stderr)}"
+            )
+        return stdout, stderr
+    except asyncio.CancelledError:
+        await _terminate_process_group(proc)
+        raise
+    except asyncio.TimeoutError as exc:
+        await _terminate_process_group(proc)
+        raise BackendExecutionError(f"{cmd[0]} timed out after {timeout:g}s") from exc
+    except BaseException:
+        await _terminate_process_group(proc)
+        raise
+    finally:
+        disconnect_wait.cancel()
+        with suppress(asyncio.CancelledError):
+            await disconnect_wait
+        if monitor is not None:
+            monitor.cancel()
+            with suppress(asyncio.CancelledError):
+                await monitor
+        if not communicate.done():
+            communicate.cancel()
+            with suppress(asyncio.CancelledError):
+                await communicate
 
 
 async def stream_process(
@@ -157,6 +246,7 @@ async def stream_process(
             stdin=asyncio.subprocess.PIPE if input_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_process_group_kwargs(),
         )
     except OSError as exc:
         raise BackendExecutionError(f"Cannot start {cmd[0]}: {exc.strerror or exc}") from exc
@@ -186,8 +276,7 @@ async def stream_process(
                 yield chunk
             await asyncio.wait_for(proc.wait(), timeout=_DEFAULT_TIMEOUT)
         except asyncio.CancelledError:
-            proc.kill()
-            await proc.wait()
+            await _terminate_process_group(proc)
             raise
         finally:
             await stderr_task
@@ -320,8 +409,13 @@ def _page_flags(first: int | None, last: int | None) -> list[str]:
     return flags
 
 
-async def _pdf_metadata(pdfinfo_bin: str, source: Path) -> dict[str, Any]:
-    stdout, _ = await run_process([pdfinfo_bin, str(source)])
+async def _pdf_metadata(
+    pdfinfo_bin: str,
+    source: Path,
+    *,
+    request: Request | None = None,
+) -> dict[str, Any]:
+    stdout, _ = await run_process([pdfinfo_bin, str(source)], request=request)
     metadata = parse_pdfinfo(stdout.decode("utf-8", errors="replace"))
     try:
         metadata["Pages"] = int(metadata["Pages"])
@@ -346,11 +440,37 @@ async def _ocr_lang(state: AppState, lang: str | None = None) -> str:
     return default if _OCR_LANG_RE.fullmatch(default) else _OCR_LANG
 
 
-def _schedule(state: AppState, coro: Any) -> asyncio.Task[Any]:
+def _schedule(state: AppState, coro: Any, *, job_id: str | None = None) -> asyncio.Task[Any]:
     task = asyncio.create_task(coro)
     state.tasks.add(task)
-    task.add_done_callback(state.tasks.discard)
+
+    def _done(finished: asyncio.Task[Any]) -> None:
+        state.tasks.discard(finished)
+        if job_id is not None and state.job_tasks.get(job_id) is finished:
+            state.job_tasks.pop(job_id, None)
+
+    task.add_done_callback(_done)
+    if job_id is not None:
+        state.job_tasks[job_id] = task
     return task
+
+
+def _cleanup_job_work(state: AppState, job_id: str) -> None:
+    """Remove uploaded input, partial outputs and archives; keep job.json status."""
+    try:
+        workdir = state.jobs.workdir(job_id)
+    except LookupError:
+        return
+    if not workdir.is_dir():
+        return
+    for entry in workdir.iterdir():
+        if entry.name == "job.json":
+            continue
+        if entry.is_dir():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            with suppress(OSError):
+                entry.unlink()
 
 
 async def _cleanup_loop(store: JobStore, interval: float = 300.0) -> None:
@@ -452,6 +572,14 @@ async def _run_video_job(
             },
         )
     except asyncio.CancelledError:
+        state.jobs.update(
+            job_id,
+            status="cancelled",
+            progress="cancelled",
+            finished_at=time.time(),
+            result={"error": None},
+        )
+        _cleanup_job_work(state, job_id)
         raise
     except Exception as exc:
         state.jobs.update(
@@ -488,6 +616,7 @@ def create_app() -> FastAPI:
     app.state.image_lock = state.image_lock
     app.state.docling_lock = state.docling_lock
     app.state.jobs = state.jobs
+    app.state.job_tasks = state.job_tasks
 
     @app.exception_handler(UnsupportedBackendError)
     async def _unsupported(_request: Request, exc: UnsupportedBackendError) -> JSONResponse:
@@ -553,6 +682,7 @@ def create_app() -> FastAPI:
 
     @app.post("/stt")
     async def stt(
+        request: Request,
         file: UploadFile = File(...),
         backend: Literal["auto", "hex", "whisper"] = Form("auto"),
         language: str | None = Form(None),
@@ -585,7 +715,7 @@ def create_app() -> FastAPI:
                     cmd.extend(["--model", chosen_model])
                 if language:
                     cmd.extend(["--language", language])
-            stdout, _ = await run_process(cmd)
+            stdout, _ = await run_process(cmd, request=request)
             text = stdout.decode("utf-8", errors="replace").strip()
             if selected == "whisper":
                 transcript = source.with_name(f"{source.stem}.txt")
@@ -595,6 +725,7 @@ def create_app() -> FastAPI:
 
     @app.post("/ocr")
     async def ocr(
+        request: Request,
         file: UploadFile = File(...),
         backend: Literal["auto", "tesseract", "docling"] = Form("auto"),
         lang: str | None = Form(None),
@@ -605,11 +736,11 @@ def create_app() -> FastAPI:
         async with _temp_upload(file) as source:
             if selected == "tesseract":
                 cmd = [path, str(source), "stdout", "-l", ocr_lang]
-                stdout, _ = await run_process(cmd)
+                stdout, _ = await run_process(cmd, request=request)
                 text = stdout.decode("utf-8", errors="replace").strip()
             else:
                 cmd = [path, "convert", str(source), "--to", "text", "--output", str(source.parent)]
-                stdout, _ = await run_process(cmd)
+                stdout, _ = await run_process(cmd, request=request)
                 converted = source.with_name(f"{source.stem}.txt")
                 text = (
                     converted.read_text(encoding="utf-8", errors="replace").strip()
@@ -620,9 +751,10 @@ def create_app() -> FastAPI:
 
     @app.post("/nobg")
     async def nobg(
+        request: Request,
         file: UploadFile = File(...),
         backend: str = Form("auto"),
-        device: str | None = Form(None),
+        device: str | None = Form("auto"),
         model: str | None = Form(None),
         bg_color: str | None = Form(None),
         fg_color: str | None = Form(None),
@@ -650,7 +782,7 @@ def create_app() -> FastAPI:
 
         if selected == "nobg":
             if device is not None:
-                device = device.strip()
+                device = device.strip().lower()
                 if schema["devices"] and device not in schema["devices"]:
                     raise HTTPException(status_code=400, detail="Invalid 'device' value")
             if model is not None and not _MODEL_TOKEN_RE.fullmatch(model.strip()):
@@ -684,11 +816,13 @@ def create_app() -> FastAPI:
                     cmd.append("--alpha")
             else:
                 cmd = [path, "remove", str(source), "--output", str(output)]
-                if device and schema["supports"].get("device"):
+                # device=auto (or None) must omit --device: nobg auto-detects the
+                # fastest accelerator itself, while --device auto is a runtime error.
+                if device and device != "auto" and schema["supports"].get("device"):
                     cmd.extend(["--device", device])
                 if model and schema["supports"].get("model"):
                     cmd.extend(["--model", model.strip()])
-            await run_process(cmd)
+            await run_process(cmd, request=request)
             if not output.is_file():
                 raise BackendExecutionError(f"{selected} did not produce an output image")
             return Response(
@@ -698,7 +832,7 @@ def create_app() -> FastAPI:
             )
 
     @app.post("/detect")
-    async def detect(payload: DetectRequest) -> dict[str, Any]:
+    async def detect(request: Request, payload: DetectRequest) -> dict[str, Any]:
         if not payload.text.strip():
             raise HTTPException(status_code=400, detail="text is required")
         selected = state.capabilities.resolve("detect", payload.backend)
@@ -708,7 +842,7 @@ def create_app() -> FastAPI:
         else:
             # lynote-ai and houtini-ai both expose `scan --text <text> --json`.
             cmd = [path, "scan", "--text", payload.text, "--json"]
-        stdout, _ = await run_process(cmd)
+        stdout, _ = await run_process(cmd, request=request)
         raw = stdout.decode("utf-8", errors="replace").strip()
         try:
             result = json.loads(raw)
@@ -732,7 +866,7 @@ def create_app() -> FastAPI:
             output = Path(directory) / "output.png"
             cmd = [path, "generate", prompt, *args, "--out", str(output)]
             async with state.image_lock:
-                await run_process(cmd, timeout=timeout)
+                await run_process(cmd, timeout=timeout, request=request)
             if not output.is_file():
                 raise BackendExecutionError("confyui did not produce an output image")
             return Response(content=output.read_bytes(), media_type="image/png")
@@ -757,13 +891,14 @@ def create_app() -> FastAPI:
             output = Path(directory) / "output.png"
             cmd = [path, "edit", str(source), prompt, *args, "--out", str(output)]
             async with state.image_lock:
-                await run_process(cmd, timeout=timeout)
+                await run_process(cmd, timeout=timeout, request=request)
             if not output.is_file():
                 raise BackendExecutionError("confyui did not produce an output image")
             return Response(content=output.read_bytes(), media_type="image/png")
 
     @app.post("/pdf/extract")
     async def pdf_extract(
+        request: Request,
         file: UploadFile = File(...),
         mode: Literal["fast", "rich", "ocr"] = Form("fast"),
         pages: str | None = Form(None),
@@ -777,9 +912,12 @@ def create_app() -> FastAPI:
             pdftotext_bin = state.capabilities.require("pdftotext")
             pdfinfo_bin = state.capabilities.require("pdfinfo")
             async with _temp_upload(file, ".pdf") as source:
-                metadata = await _pdf_metadata(pdfinfo_bin, source)
+                metadata = await _pdf_metadata(pdfinfo_bin, source, request=request)
                 text_path = source.with_name("text.txt")
-                await run_process([pdftotext_bin, *_page_flags(first, last), str(source), str(text_path)])
+                await run_process(
+                    [pdftotext_bin, *_page_flags(first, last), str(source), str(text_path)],
+                    request=request,
+                )
                 text = text_path.read_text(encoding="utf-8", errors="replace").strip()
             return {"mode": "fast", "metadata": metadata, "text": text}
 
@@ -789,16 +927,22 @@ def create_app() -> FastAPI:
             info = state.capabilities.snapshot()["binaries"]["pdfinfo"]
             ocr_lang = await _ocr_lang(state)
             async with _temp_upload(file, ".pdf") as source:
-                metadata = await _pdf_metadata(info["path"], source) if info["available"] else {}
+                metadata = (
+                    await _pdf_metadata(info["path"], source, request=request)
+                    if info["available"]
+                    else {}
+                )
                 prefix = source.with_name("page")
                 await run_process(
-                    [pdftoppm_bin, "-png", "-r", "300", *_page_flags(first, last), str(source), str(prefix)]
+                    [pdftoppm_bin, "-png", "-r", "300", *_page_flags(first, last), str(source), str(prefix)],
+                    request=request,
                 )
                 images = sorted(source.parent.glob("page-*.png"))
                 texts: list[str] = []
                 for image in images:
                     stdout, _ = await run_process(
-                        [tesseract_bin, str(image), "stdout", "-l", ocr_lang]
+                        [tesseract_bin, str(image), "stdout", "-l", ocr_lang],
+                        request=request,
                     )
                     texts.append(stdout.decode("utf-8", errors="replace").strip())
             return {
@@ -811,7 +955,11 @@ def create_app() -> FastAPI:
         docling_bin = state.capabilities.require("docling")
         info = state.capabilities.snapshot()["binaries"]["pdfinfo"]
         async with _temp_upload(file, ".pdf") as source:
-            metadata = await _pdf_metadata(info["path"], source) if info["available"] else {}
+            metadata = (
+                await _pdf_metadata(info["path"], source, request=request)
+                if info["available"]
+                else {}
+            )
             out_dir = source.parent / "out"
             out_dir.mkdir(parents=True, exist_ok=True)
             cmd = [
@@ -831,7 +979,7 @@ def create_app() -> FastAPI:
                 cmd.extend(["--page-range", pages])
             cmd.append(str(source))
             async with state.docling_lock:
-                await run_process(cmd, timeout=_DOCLING_TIMEOUT)
+                await run_process(cmd, timeout=_DOCLING_TIMEOUT, request=request)
             markdown, summary, artifacts = find_docling_outputs(out_dir, source.stem)
             job = state.jobs.create("pdf")
             job_id = job["job_id"]
@@ -871,21 +1019,21 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/pdf/audit")
-    async def pdf_audit(file: UploadFile = File(...)) -> dict[str, Any]:
+    async def pdf_audit(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
         pdfinfo_bin = state.capabilities.require("pdfinfo")
         pdffonts_bin = state.capabilities.require("pdffonts")
         pdftotext_bin = state.capabilities.require("pdftotext")
         async with _temp_upload(file, ".pdf") as source:
-            info_out, _ = await run_process([pdfinfo_bin, str(source)])
+            info_out, _ = await run_process([pdfinfo_bin, str(source)], request=request)
             metadata = parse_pdfinfo(info_out.decode("utf-8", errors="replace"))
             try:
                 page_count = int(metadata["Pages"])
             except (KeyError, ValueError):
                 page_count = 0
-            fonts_out, _ = await run_process([pdffonts_bin, str(source)])
+            fonts_out, _ = await run_process([pdffonts_bin, str(source)], request=request)
             fonts = parse_pdffonts(fonts_out.decode("utf-8", errors="replace"))
             text_path = source.with_name("text.txt")
-            await run_process([pdftotext_bin, str(source), str(text_path)])
+            await run_process([pdftotext_bin, str(source), str(text_path)], request=request)
             text = text_path.read_text(encoding="utf-8", errors="replace")
         heuristic = classify_text(text, page_count)
         return {
@@ -901,11 +1049,13 @@ def create_app() -> FastAPI:
         file: UploadFile = File(...),
         sampling_mode: Literal["scene", "fixed"] = Form("scene"),
         ocr_keyframes: bool = Form(True),
-        asr_model: Literal[_ASR_MODELS] = Form("whisper_turbo"),
+        asr_model: Literal[_ASR_MODELS] | None = Form(None),
     ) -> JSONResponse:
         docling_bin = state.capabilities.require("docling")
         tesseract_bin = state.capabilities.require("tesseract") if ocr_keyframes else None
         ocr_lang = await _ocr_lang(state) if ocr_keyframes else _OCR_LANG
+        schema = await _schema(state)
+        chosen_asr = asr_model or schema["video"].get("default_asr_model") or "whisper_turbo"
         job = state.jobs.create("video")
         job_id = job["job_id"]
         source = await _save_upload(file, state.jobs.workdir(job_id), ".mp4")
@@ -919,14 +1069,39 @@ def create_app() -> FastAPI:
                 tesseract_bin=tesseract_bin,
                 sampling_mode=sampling_mode,
                 ocr_keyframes=ocr_keyframes,
-                asr_model=asr_model,
+                asr_model=chosen_asr,
                 ocr_lang=ocr_lang,
             ),
+            job_id=job_id,
         )
         return JSONResponse(
             status_code=202,
             content={"job_id": job_id, "status": "queued", "poll_url": f"/jobs/{job_id}"},
         )
+
+    @app.post("/jobs/{job_id}/cancel")
+    @app.delete("/jobs/{job_id}")
+    async def job_cancel(job_id: str) -> dict[str, Any]:
+        """Cancel a running or queued job and terminate its backend process group."""
+        if state.jobs.get(job_id) is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        task = state.job_tasks.get(job_id)
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=6.0)
+                except asyncio.TimeoutError:
+                    pass
+        _cleanup_job_work(state, job_id)
+        state.jobs.update(
+            job_id,
+            status="cancelled",
+            progress="cancelled",
+            finished_at=time.time(),
+            result={"error": None},
+        )
+        return {"job_id": job_id, "status": "cancelled"}
 
     @app.get("/jobs/{job_id}")
     async def job_status(job_id: str) -> dict[str, Any]:

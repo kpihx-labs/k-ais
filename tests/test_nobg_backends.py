@@ -89,7 +89,7 @@ def install_executor(
 ) -> list[list[str]]:
     calls: list[list[str]] = []
 
-    async def fake_run_process(cmd, *, input_bytes=None, timeout=300.0):
+    async def fake_run_process(cmd, *, input_bytes=None, timeout=300.0, request=None):
         calls.append(list(cmd))
         tool = Path(cmd[0]).name
         if writes_output:
@@ -149,7 +149,7 @@ def test_nobg_schema_backends_metadata_and_live_supports(monkeypatch: pytest.Mon
     schema = discovery.scan_options()["nobg"]
 
     # Legacy fields preserved for backwards compatibility.
-    assert schema["devices"] == ["auto", "cpu", "cuda", "xpu"]
+    assert schema["devices"] == ["auto", "xpu", "cuda", "cpu"]
     assert schema["default_device"] == "auto"
     assert schema["supports"] == {"device": True, "model": False}
     assert schema["source"] == "nobg remove --help"

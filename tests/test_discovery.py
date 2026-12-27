@@ -217,7 +217,7 @@ def test_scan_options_discovers_live_schemas(xdg_host: dict[str, Path], monkeypa
         "whisper_turbo", "whisper_turbo_native", "whisper_small", "whisper_small_native"
     ]
     assert schema["video"]["default_asr_model"] == "whisper_turbo"
-    assert schema["nobg"]["devices"] == ["auto", "cpu", "cuda", "xpu"]
+    assert schema["nobg"]["devices"] == ["auto", "xpu", "cuda", "cpu"]
     assert schema["nobg"]["supports"]["model"] is False
     assert [b["id"] for b in schema["nobg"]["backends"]] == [
         "auto", "nobg", "bgone", "rembg"
@@ -379,7 +379,7 @@ def test_capabilities_schema_caching_and_refresh_bypass(
 
     install_probes(monkeypatch)
 
-    async def recorder(cmd, *, input_bytes=None, timeout=300.0):
+    async def recorder(cmd, *, input_bytes=None, timeout=300.0, request=None):
         recorder.calls.append(list(cmd))
         return b"", b""
 
@@ -420,7 +420,7 @@ def test_capabilities_schema_caching_and_refresh_bypass(
 def test_stt_optional_model_and_language(monkeypatch: pytest.MonkeyPatch, xdg_host: dict[str, Path]):
     install_probes(monkeypatch)
 
-    async def recorder(cmd, *, input_bytes=None, timeout=300.0):
+    async def recorder(cmd, *, input_bytes=None, timeout=300.0, request=None):
         recorder.calls.append(list(cmd))
         return b"bonjour\n", b""
 
@@ -463,7 +463,7 @@ def test_ocr_lang_validation_and_dynamic_default(
 ):
     install_probes(monkeypatch)
 
-    async def recorder(cmd, *, input_bytes=None, timeout=300.0):
+    async def recorder(cmd, *, input_bytes=None, timeout=300.0, request=None):
         recorder.calls.append(list(cmd))
         return b"OCR\n", b""
 
@@ -533,7 +533,7 @@ def test_image_and_nobg_optional_parameters(
 ):
     install_probes(monkeypatch)
 
-    async def recorder(cmd, *, input_bytes=None, timeout=300.0):
+    async def recorder(cmd, *, input_bytes=None, timeout=300.0, request=None):
         recorder.calls.append(list(cmd))
         for flag in ("--out", "--output"):
             if flag in cmd:

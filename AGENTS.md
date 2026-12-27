@@ -22,7 +22,9 @@ deploy/
 tests/
 ├── test_k_ais.py      # mocked subprocess / discovery / selection tests
 ├── test_discovery.py  # option schema, cache and optional parameter tests
-└── test_pdf_video.py  # PDF, video job, archive and TTL tests
+├── test_pdf_video.py  # PDF, video job, archive and TTL tests
+├── test_nobg_backends.py  # multi-backend discovery and POST /nobg tests
+└── test_auto_and_cancellation.py  # auto-first defaults, process-group and job cancellation tests
 ```
 
 ## Rules
@@ -33,4 +35,5 @@ tests/
 - Never use `shell=True`; always pass argument lists to subprocesses.
 - Image generation and editing share one `asyncio.Semaphore(1)` so the underlying daemon's auto-start and idle watchdog own VRAM lifecycle; Docling PDF-rich and video runs share a separate `asyncio.Semaphore(1)` for XPU serialization.
 - Always export images with `--image-export-mode referenced` (never `embedded` base64).
+- Spawn backend CLIs in their own process group and terminate the whole group (SIGTERM -> 2s -> SIGKILL) on client disconnect, timeout or cancellation; never force `device=cpu` in defaults — `auto` lets backends select the best accelerator.
 - Remain agnostic: no personal names, accounts, handles or machine paths in code, tests or docs (author/license metadata excluded).
