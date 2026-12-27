@@ -7,13 +7,14 @@ import json
 import os
 import re
 import tempfile
-from contextlib import asynccontextmanager
+import time
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal, Sequence
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -24,9 +25,29 @@ from k_ais.capabilities import (
     CapabilityRegistry,
     UnsupportedBackendError,
 )
+from k_ais.jobs import JobStore
+from k_ais.pdf_video import (
+    classify_text,
+    find_docling_outputs,
+    parse_pdfinfo,
+    parse_pdffonts,
+    parse_pages_spec,
+    parse_vtt,
+)
 
 DEFAULT_EDGE_VOICE = "en-US-EmmaMultilingualNeural"
 _DEFAULT_TIMEOUT = 300.0
+_DOCLING_TIMEOUT = 1800.0
+_OCR_LANG = "eng+fra"
+_ASR_MODELS = (
+    "whisper_turbo",
+    "whisper_tiny",
+    "whisper_base",
+    "whisper_small",
+    "whisper_medium",
+    "whisper_large",
+    "whisper_turbo_native",
+)
 _SENSITIVE_RE = re.compile(
     r"(?i)((?:token|key|secret|password|authorization)[\s:=]+)[^\s,;]+"
 )
@@ -63,6 +84,10 @@ class AppState:
     capabilities: CapabilityRegistry
     # Serializes confyui calls so its auto-start and idle watchdog own VRAM.
     image_lock: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
+    # Serializes Docling XPU/CPU-heavy runs across rich PDF and video jobs.
+    docling_lock: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
+    jobs: JobStore = field(default_factory=JobStore)
+    tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
 
 def _safe_detail(data: bytes) -> str:
@@ -202,12 +227,152 @@ async def _parse_image_request(
     raise HTTPException(status_code=415, detail="Expected application/json or multipart/form-data")
 
 
+async def _save_upload(upload: UploadFile, directory: Path, fallback_suffix: str = ".bin") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"input{_safe_suffix(upload.filename, fallback_suffix)}"
+    path.write_bytes(await upload.read())
+    return path
+
+
 @asynccontextmanager
 async def _temp_upload(upload: UploadFile, fallback_suffix: str = ".bin") -> AsyncIterator[Path]:
     with tempfile.TemporaryDirectory(prefix="k-ais-") as directory:
-        path = Path(directory) / f"input{_safe_suffix(upload.filename, fallback_suffix)}"
-        path.write_bytes(await upload.read())
-        yield path
+        yield await _save_upload(upload, Path(directory), fallback_suffix)
+
+
+def _page_flags(first: int | None, last: int | None) -> list[str]:
+    flags: list[str] = []
+    if first is not None:
+        flags.extend(["-f", str(first)])
+    if last is not None:
+        flags.extend(["-l", str(last)])
+    return flags
+
+
+async def _pdf_metadata(pdfinfo_bin: str, source: Path) -> dict[str, Any]:
+    stdout, _ = await run_process([pdfinfo_bin, str(source)])
+    metadata = parse_pdfinfo(stdout.decode("utf-8", errors="replace"))
+    try:
+        metadata["Pages"] = int(metadata["Pages"])
+    except (KeyError, ValueError):
+        pass
+    return metadata
+
+
+def _schedule(state: AppState, coro: Any) -> asyncio.Task[Any]:
+    task = asyncio.create_task(coro)
+    state.tasks.add(task)
+    task.add_done_callback(state.tasks.discard)
+    return task
+
+
+async def _cleanup_loop(store: JobStore, interval: float = 300.0) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        store.cleanup()
+
+
+def _collect_files(out_dir: Path) -> list[tuple[Path, str]]:
+    return [(p, p.relative_to(out_dir).as_posix()) for p in sorted(out_dir.rglob("*")) if p.is_file()]
+
+
+async def _run_video_job(
+    state: AppState,
+    job_id: str,
+    source: Path,
+    *,
+    docling_bin: str,
+    tesseract_bin: str | None,
+    sampling_mode: str,
+    ocr_keyframes: bool,
+    asr_model: str,
+) -> None:
+    """Background worker: Docling VideoPipeline -> optional tesseract -> archive."""
+    out_dir = source.parent / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state.jobs.update(job_id, status="running", progress="docling", started_at=time.time())
+    try:
+        cmd = [
+            docling_bin,
+            "convert",
+            str(source),
+            "--to",
+            "md",
+            "--to",
+            "vtt",
+            "--image-export-mode",
+            "referenced",
+            "--video-sampling-mode",
+            sampling_mode,
+            "--asr-model",
+            asr_model,
+            "--output",
+            str(out_dir),
+        ]
+        async with state.docling_lock:
+            await run_process(cmd, timeout=_DOCLING_TIMEOUT)
+
+        markdown, _, artifacts = find_docling_outputs(out_dir, source.stem)
+        vtt_path = out_dir / f"{source.stem}.vtt"
+        transcript = (
+            parse_vtt(vtt_path.read_text(encoding="utf-8", errors="replace"))
+            if vtt_path.is_file()
+            else ""
+        )
+
+        ocr_texts: list[str] = []
+        if ocr_keyframes and artifacts and tesseract_bin:
+            state.jobs.update(job_id, progress="ocr")
+            for image in artifacts:
+                stdout, _ = await run_process(
+                    [tesseract_bin, str(image), "stdout", "-l", _OCR_LANG], timeout=120.0
+                )
+                ocr_texts.append(stdout.decode("utf-8", errors="replace").strip())
+            sections = [
+                f"### {image.name}\n{text}"
+                for image, text in zip(artifacts, ocr_texts)
+                if text
+            ]
+            if sections:
+                markdown = (
+                    markdown.rstrip() + "\n\n## Keyframe OCR\n\n" + "\n\n".join(sections) + "\n"
+                )
+            ocr_file = out_dir / "keyframe-ocr.txt"
+            ocr_file.write_text(
+                "\n\n".join(
+                    f"### {image.name}\n{text}"
+                    for image, text in zip(artifacts, ocr_texts)
+                    if text
+                ),
+                encoding="utf-8",
+            )
+
+        state.jobs.update(job_id, progress="packaging")
+        state.jobs.make_archive(state.jobs.archive_path(job_id), _collect_files(out_dir))
+        state.jobs.update(
+            job_id,
+            status="completed",
+            progress="completed",
+            finished_at=time.time(),
+            result={
+                "markdown": markdown,
+                "transcript": transcript,
+                "keyframe_count": len(artifacts),
+                "ocr_text": "\n\n".join(text for text in ocr_texts if text) or None,
+                "error": None,
+                "archive_url": f"/jobs/{job_id}/archive",
+            },
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        state.jobs.update(
+            job_id,
+            status="failed",
+            progress="failed",
+            finished_at=time.time(),
+            result={"error": _safe_detail(str(exc).encode())},
+        )
 
 
 def create_app() -> FastAPI:
@@ -216,11 +381,23 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.capabilities.refresh()
-        yield
+        cleanup_task = asyncio.create_task(_cleanup_loop(state.jobs))
+        try:
+            yield
+        finally:
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup_task
+            for task in list(state.tasks):
+                task.cancel()
+            if state.tasks:
+                await asyncio.gather(*state.tasks, return_exceptions=True)
 
     app = FastAPI(title="k-ais", version="0.1.0", lifespan=lifespan)
     app.state.capabilities = state.capabilities
     app.state.image_lock = state.image_lock
+    app.state.docling_lock = state.docling_lock
+    app.state.jobs = state.jobs
 
     @app.exception_handler(UnsupportedBackendError)
     async def _unsupported(_request: Request, exc: UnsupportedBackendError) -> JSONResponse:
@@ -396,6 +573,203 @@ def create_app() -> FastAPI:
             if not output.is_file():
                 raise BackendExecutionError("confyui did not produce an output image")
             return Response(content=output.read_bytes(), media_type="image/png")
+
+    @app.post("/pdf/extract")
+    async def pdf_extract(
+        file: UploadFile = File(...),
+        mode: Literal["fast", "rich", "ocr"] = Form("fast"),
+        pages: str | None = Form(None),
+    ) -> dict[str, Any]:
+        try:
+            first, last = parse_pages_spec(pages)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if mode == "fast":
+            pdftotext_bin = state.capabilities.require("pdftotext")
+            pdfinfo_bin = state.capabilities.require("pdfinfo")
+            async with _temp_upload(file, ".pdf") as source:
+                metadata = await _pdf_metadata(pdfinfo_bin, source)
+                text_path = source.with_name("text.txt")
+                await run_process([pdftotext_bin, *_page_flags(first, last), str(source), str(text_path)])
+                text = text_path.read_text(encoding="utf-8", errors="replace").strip()
+            return {"mode": "fast", "metadata": metadata, "text": text}
+
+        if mode == "ocr":
+            pdftoppm_bin = state.capabilities.require("pdftoppm")
+            tesseract_bin = state.capabilities.require("tesseract")
+            info = state.capabilities.snapshot()["binaries"]["pdfinfo"]
+            async with _temp_upload(file, ".pdf") as source:
+                metadata = await _pdf_metadata(info["path"], source) if info["available"] else {}
+                prefix = source.with_name("page")
+                await run_process(
+                    [pdftoppm_bin, "-png", "-r", "300", *_page_flags(first, last), str(source), str(prefix)]
+                )
+                images = sorted(source.parent.glob("page-*.png"))
+                texts: list[str] = []
+                for image in images:
+                    stdout, _ = await run_process(
+                        [tesseract_bin, str(image), "stdout", "-l", _OCR_LANG]
+                    )
+                    texts.append(stdout.decode("utf-8", errors="replace").strip())
+            return {
+                "mode": "ocr",
+                "metadata": metadata,
+                "page_count": len(images),
+                "text": "\n\n".join(texts),
+            }
+
+        docling_bin = state.capabilities.require("docling")
+        info = state.capabilities.snapshot()["binaries"]["pdfinfo"]
+        async with _temp_upload(file, ".pdf") as source:
+            metadata = await _pdf_metadata(info["path"], source) if info["available"] else {}
+            out_dir = source.parent / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                docling_bin,
+                "--from",
+                "pdf",
+                "--to",
+                "md",
+                "--to",
+                "json",
+                "--image-export-mode",
+                "referenced",
+                "--output",
+                str(out_dir),
+            ]
+            if pages:
+                cmd.extend(["--page-range", pages])
+            cmd.append(str(source))
+            async with state.docling_lock:
+                await run_process(cmd, timeout=_DOCLING_TIMEOUT)
+            markdown, summary, artifacts = find_docling_outputs(out_dir, source.stem)
+            job = state.jobs.create("pdf")
+            job_id = job["job_id"]
+            try:
+                state.jobs.make_archive(state.jobs.archive_path(job_id), _collect_files(out_dir))
+                state.jobs.update(
+                    job_id,
+                    status="completed",
+                    progress="completed",
+                    finished_at=time.time(),
+                    result={
+                        "markdown": markdown,
+                        "json_summary": summary,
+                        "image_count": len(artifacts),
+                        "error": None,
+                        "archive_url": f"/jobs/{job_id}/archive",
+                    },
+                )
+            except Exception as exc:
+                state.jobs.update(
+                    job_id,
+                    status="failed",
+                    progress="failed",
+                    finished_at=time.time(),
+                    result={"error": _safe_detail(str(exc).encode())},
+                )
+                raise
+        return {
+            "mode": "rich",
+            "metadata": metadata,
+            "markdown": markdown,
+            "tables": summary.get("tables", 0),
+            "json_summary": summary,
+            "image_count": len(artifacts),
+            "job_id": job_id,
+            "archive_url": f"/jobs/{job_id}/archive",
+        }
+
+    @app.post("/pdf/audit")
+    async def pdf_audit(file: UploadFile = File(...)) -> dict[str, Any]:
+        pdfinfo_bin = state.capabilities.require("pdfinfo")
+        pdffonts_bin = state.capabilities.require("pdffonts")
+        pdftotext_bin = state.capabilities.require("pdftotext")
+        async with _temp_upload(file, ".pdf") as source:
+            info_out, _ = await run_process([pdfinfo_bin, str(source)])
+            metadata = parse_pdfinfo(info_out.decode("utf-8", errors="replace"))
+            try:
+                page_count = int(metadata["Pages"])
+            except (KeyError, ValueError):
+                page_count = 0
+            fonts_out, _ = await run_process([pdffonts_bin, str(source)])
+            fonts = parse_pdffonts(fonts_out.decode("utf-8", errors="replace"))
+            text_path = source.with_name("text.txt")
+            await run_process([pdftotext_bin, str(source), str(text_path)])
+            text = text_path.read_text(encoding="utf-8", errors="replace")
+        heuristic = classify_text(text, page_count)
+        return {
+            "page_count": page_count,
+            "metadata": metadata,
+            "font_count": len(fonts),
+            "fonts": fonts,
+            **heuristic,
+        }
+
+    @app.post("/video/digest", status_code=202)
+    async def video_digest(
+        file: UploadFile = File(...),
+        sampling_mode: Literal["scene", "fixed"] = Form("scene"),
+        ocr_keyframes: bool = Form(True),
+        asr_model: Literal[_ASR_MODELS] = Form("whisper_turbo"),
+    ) -> JSONResponse:
+        docling_bin = state.capabilities.require("docling")
+        tesseract_bin = state.capabilities.require("tesseract") if ocr_keyframes else None
+        job = state.jobs.create("video")
+        job_id = job["job_id"]
+        source = await _save_upload(file, state.jobs.workdir(job_id), ".mp4")
+        _schedule(
+            state,
+            _run_video_job(
+                state,
+                job_id,
+                source,
+                docling_bin=docling_bin,
+                tesseract_bin=tesseract_bin,
+                sampling_mode=sampling_mode,
+                ocr_keyframes=ocr_keyframes,
+                asr_model=asr_model,
+            ),
+        )
+        return JSONResponse(
+            status_code=202,
+            content={"job_id": job_id, "status": "queued", "poll_url": f"/jobs/{job_id}"},
+        )
+
+    @app.get("/jobs/{job_id}")
+    async def job_status(job_id: str) -> dict[str, Any]:
+        record = state.jobs.get(job_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        elapsed = record.get("elapsed_s")
+        if elapsed is None:
+            ref = record.get("started_at") or record["created_at"]
+            elapsed = round(max(0.0, time.time() - float(ref)), 3)
+        result = record.get("result", {})
+        return {
+            "job_id": job_id,
+            "kind": record.get("kind"),
+            "status": record["status"],
+            "progress": record.get("progress"),
+            "elapsed_s": elapsed,
+            "result": {
+                "markdown": result.get("markdown"),
+                "transcript": result.get("transcript"),
+                "keyframe_count": result.get("keyframe_count"),
+                "error": result.get("error"),
+                "archive_url": result.get("archive_url"),
+            },
+        }
+
+    @app.get("/jobs/{job_id}/archive")
+    async def job_archive(job_id: str) -> FileResponse:
+        if state.jobs.get(job_id) is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        archive = state.jobs.archive_path(job_id)
+        if not archive.is_file():
+            raise HTTPException(status_code=404, detail="Archive not available")
+        return FileResponse(archive, media_type="application/zip", filename=f"{job_id}.zip")
 
     return app
 

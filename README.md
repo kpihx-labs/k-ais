@@ -1,6 +1,6 @@
 # k-ais
 
-Agnostic local AI microservice. One HTTP API over the local CLI tools you already have: speech-to-text, text-to-speech, OCR, background removal, AI-text detection, and image generation/editing.
+Agnostic local AI microservice. One HTTP API over the local CLI tools you already have: speech-to-text, text-to-speech, OCR, PDF extraction/audit, async video digest, background removal, AI-text detection, and image generation/editing.
 
 No models are bundled or downloaded by this service. Backends are discovered dynamically from `PATH` and optional `K_AIS_*` environment overrides at startup and on every capabilities refresh. Install only the backends you need on each host; the API reports what is actually available.
 
@@ -16,6 +16,18 @@ No models are bundled or downloaded by this service. Backends are discovered dyn
 | `image` | `confyui` | `confyui` |
 
 `confyui` handles ComfyUI auto-start and its 30-minute idle watchdog itself. To prevent concurrent calls from spawning competing daemons or fighting over VRAM, `/image/generate` and `/image/edit` share a single `asyncio.Semaphore(1)`.
+
+### PDF and video pipelines
+
+| Pipeline | Required binaries | Command shape |
+|---|---|---|
+| `POST /pdf/extract` `mode=fast` | `pdftotext`, `pdfinfo` | `pdfinfo` + `pdftotext` |
+| `POST /pdf/extract` `mode=ocr` | `pdftoppm`, `tesseract` | `pdftoppm -png -r 300` + `tesseract ... stdout -l eng+fra` |
+| `POST /pdf/extract` `mode=rich` | `docling` | `docling --from pdf --to md --to json --image-export-mode referenced` |
+| `POST /pdf/audit` | `pdfinfo`, `pdffonts`, `pdftotext` | metadata, font table, native-text vs scanned heuristic |
+| `POST /video/digest` | `docling` (+ `tesseract` for keyframe OCR) | `docling convert --to md --to vtt --image-export-mode referenced --video-sampling-mode scene\|fixed --asr-model whisper_turbo` |
+
+Docling always runs with `--image-export-mode referenced`: extracted figures and keyframes are PNG files next to the Markdown, never base64 embedded. Rich PDF and video Docling runs share a single `asyncio.Semaphore(1)` so the XPU/CPU-heavy pipeline never overlaps with itself. Video jobs return `HTTP 202 Accepted` immediately and are processed in the background; results, jobs and zip archives live under `/var/tmp/k-ais-jobs` with automatic 3600 s TTL cleanup.
 
 ## Installation
 
@@ -44,12 +56,14 @@ Install the backends you want separately and make sure their executables are on 
 | Variable | Effect |
 |---|---|
 | `K_AIS_EXTRA_PATH` | Additional `PATH` entries prepended during discovery |
-| `K_AIS_<TOOL>_BIN` | Explicit binary path for a tool, e.g. `K_AIS_HEX_BIN`, `K_AIS_EDGE_TTS_BIN`, `K_AIS_PIPER_BIN`, `K_AIS_TESSERACT_BIN`, `K_AIS_NOBG_BIN`, `K_AIS_UNCANNY_BIN`, `K_AIS_LYNOTE_AI_BIN`, `K_AIS_HOUTINI_AI_BIN`, `K_AIS_CONFYUI_BIN` |
+| `K_AIS_<TOOL>_BIN` | Explicit binary path for a tool, e.g. `K_AIS_HEX_BIN`, `K_AIS_EDGE_TTS_BIN`, `K_AIS_PIPER_BIN`, `K_AIS_TESSERACT_BIN`, `K_AIS_DOCLING_BIN`, `K_AIS_PDFTOTEXT_BIN`, `K_AIS_PDFINFO_BIN`, `K_AIS_PDFFONTS_BIN`, `K_AIS_PDFTOPPM_BIN`, `K_AIS_WHISPER_BIN`, `K_AIS_WHISPER_CLI_BIN`, `K_AIS_FFMPEG_BIN`, `K_AIS_NOBG_BIN`, `K_AIS_UNCANNY_BIN`, `K_AIS_LYNOTE_AI_BIN`, `K_AIS_HOUTINI_AI_BIN`, `K_AIS_CONFYUI_BIN` |
 | `K_AIS_EDGE_VOICE` | Default `edge-tts` voice (`en-US-EmmaMultilingualNeural`) |
 | `K_AIS_PIPER_MODEL` | Default `piper` `.onnx` model path; a `voice` value passed to `/tts` overrides it |
 | `K_AIS_WHISPER_MODEL` | Optional `--model` value for `whisper` |
+| `K_AIS_JOB_DIR` | Job/artefacts directory for PDF rich and video jobs (default `/var/tmp/k-ais-jobs`) |
+| `K_AIS_JOB_TTL` | Job and artefact retention in seconds (default `3600`) |
 
-`/capabilities` returns only tool names, `available`, `path` and a sanitized `version` string — never environment dumps, tokens or secrets.
+`/capabilities` returns only tool names, `available`, `path` and a sanitized `version` string — never environment dumps, tokens or secrets. It also reports a live `binaries` map (including `pdftotext`, `pdfinfo`, `pdffonts`, `pdftoppm`, `tesseract`, `docling`, `whisper`, `whisper-cli`, `ffmpeg`) and derived `capabilities` booleans (`pdf_fast`, `pdf_ocr`, `pdf_rich`, `pdf_audit`, `video_digest`, `video_keyframe_ocr`, `video_asr`).
 
 ## CLI
 
@@ -87,8 +101,13 @@ curl -s -X POST http://127.0.0.1:11440/capabilities/refresh
 | `POST /detect` | JSON `{"text", "backend"?}` | `{"backend", "result"}` |
 | `POST /image/generate` | JSON or multipart `prompt`, optional `negative`, `width`, `height`, `steps`, `cfg`, `seed`, `sampler`, `scheduler`, `model`, `timeout` | `image/png` |
 | `POST /image/edit` | multipart `file` (source image) + `prompt`, optional `negative`, `denoise`, `steps`, `cfg`, `seed`, `sampler`, `scheduler`, `model`, `timeout` | `image/png` |
+| `POST /pdf/extract` | multipart `file` (PDF), `mode=fast\|rich\|ocr`, optional `pages` (`2` or `1-4`) | JSON: `metadata`, `text` (fast/ocr) or `markdown`, `tables`, `json_summary`, `image_count`, `job_id`, `archive_url` (rich) |
+| `POST /pdf/audit` | multipart `file` (PDF) | JSON: `page_count`, `metadata`, `font_count`, `fonts`, `classification`, `is_scanned`, `chars_per_page` |
+| `POST /video/digest` | multipart `file` (video), `sampling_mode=scene\|fixed`, `ocr_keyframes=true\|false`, `asr_model=whisper_turbo` | `202 Accepted`: `{"job_id", "status": "queued", "poll_url": "/jobs/<id>"}` |
+| `GET /jobs/{job_id}` | — | JSON: `status` (`queued\|running\|completed\|failed`), `progress`, `elapsed_s`, `result` (`markdown`, `transcript`, `keyframe_count`, `error`, `archive_url`) |
+| `GET /jobs/{job_id}/archive` | — | `application/zip` of referenced PNGs/keyframes and Markdown |
 
-`backend` defaults to `"auto"` on endpoints that accept it. An unavailable or unsupported explicit backend returns HTTP 503; a failing backend process returns HTTP 502.
+`backend` defaults to `"auto"` on endpoints that accept it. An unavailable or unsupported explicit backend returns HTTP 503; a failing backend process returns HTTP 502. `mode`, `pages`, `sampling_mode` and `asr_model` are validated before any backend is invoked.
 
 Examples:
 
@@ -127,6 +146,25 @@ curl -X POST http://127.0.0.1:11440/image/generate \
 
 curl -X POST http://127.0.0.1:11440/image/edit \
   -F 'file=@generated.png' -F 'prompt="give it a golden space helmet"' -o edited.png
+
+# PDF extraction (fast / OCR / Docling rich)
+curl -X POST http://127.0.0.1:11440/pdf/extract \
+  -F 'file=@report.pdf' -F 'mode=fast' -F 'pages=1-4'
+
+curl -X POST http://127.0.0.1:11440/pdf/extract \
+  -F 'file=@scan.pdf' -F 'mode=ocr'
+
+curl -X POST http://127.0.0.1:11440/pdf/extract \
+  -F 'file=@report.pdf' -F 'mode=rich' > rich.json
+# Download the referenced PNGs + Markdown using the returned job_id
+curl -X POST http://127.0.0.1:11440/pdf/audit -F 'file=@report.pdf'
+
+# Async video digest (202 + polling + zip archive)
+curl -X POST http://127.0.0.1:11440/video/digest \
+  -F 'file=@lecture.mp4' -F 'sampling_mode=scene' \
+  -F 'ocr_keyframes=true' -F 'asr_model=whisper_turbo'
+curl -s http://127.0.0.1:11440/jobs/<job_id>
+curl -s http://127.0.0.1:11440/jobs/<job_id>/archive -o keyframes.zip
 ```
 
 ## Systemd user service
@@ -180,11 +218,11 @@ Use when GPU/VRAM, microphone access, and heavy local models are available.
 
 Use as a always-on, low-resource endpoint without GPU or ComfyUI.
 
-1. `sudo apt update && sudo apt install -y python3 python3-venv curl tesseract-ocr` (add `tesseract-ocr-<lang>` packages as needed).
+1. `sudo apt update && sudo apt install -y python3 python3-venv curl tesseract-ocr poppler-utils` (add `tesseract-ocr-<lang>` packages as needed; `poppler-utils` enables PDF fast/ocr/audit).
 2. Install `uv`, then `uv tool install /path/to/k-ais` (or clone the repo and run `uv sync`).
-3. Optionally add `piper` for offline TTS and `whisper` (small model) for STT; skip `hex`, `nobg`, `uncanny`, `lynote-ai`, `houtini-ai` and `confyui` if their dependencies are too heavy.
+3. Optionally add `piper` for offline TTS and `whisper` (small model) for STT; install `docling` only if `/pdf/extract mode=rich` or `/video/digest` are required. Skip `hex`, `nobg`, `uncanny`, `lynote-ai`, `houtini-ai` and `confyui` if their dependencies are too heavy.
 4. Install the systemd unit and enable `tailscale serve --bg --https=11440 http://127.0.0.1:11440`.
-5. Check `GET /capabilities` — categories with no installed backend simply report `auto: null` and return HTTP 503 when called.
+5. Check `GET /capabilities` — categories with no installed backend simply report `auto: null`, `binaries` shows each tool's availability, `capabilities` shows derived pipeline flags, and unsupported endpoints return HTTP 503.
 
 ### Android (client, or Termux host)
 

@@ -38,6 +38,19 @@ TOOL_ENV_KEYS: dict[str, str] = {
     "confyui": "K_AIS_CONFYUI_BIN",
 }
 
+# Additional system binaries used by PDF and video pipelines.
+SYSTEM_TOOLS: dict[str, str] = {
+    "pdftotext": "K_AIS_PDFTOTEXT_BIN",
+    "pdfinfo": "K_AIS_PDFINFO_BIN",
+    "pdffonts": "K_AIS_PDFFONTS_BIN",
+    "pdftoppm": "K_AIS_PDFTOPPM_BIN",
+    "tesseract": "K_AIS_TESSERACT_BIN",
+    "docling": "K_AIS_DOCLING_BIN",
+    "whisper": "K_AIS_WHISPER_BIN",
+    "whisper-cli": "K_AIS_WHISPER_CLI_BIN",
+    "ffmpeg": "K_AIS_FFMPEG_BIN",
+}
+
 _VERSION_RE = re.compile(r"\b\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\b")
 _PROBE_TIMEOUT = 3.0
 
@@ -60,7 +73,7 @@ class BackendExecutionError(BackendError):
 
 def _probe_version(path: str) -> str | None:
     """Return a sanitized version token, or None if the CLI does not expose one."""
-    for flag in ("--version", "-V", "--help"):
+    for flag in ("--version", "-v", "-V", "--help"):
         try:
             result = subprocess.run(
                 [path, flag],
@@ -78,11 +91,31 @@ def _probe_version(path: str) -> str | None:
     return None
 
 
-def _resolve_path(tool: str, env: Mapping[str, str], search_path: str) -> str | None:
-    override = env.get(TOOL_ENV_KEYS[tool])
+def _resolve_path(
+    tool: str,
+    env: Mapping[str, str],
+    search_path: str,
+    env_keys: Mapping[str, str] | None = None,
+) -> str | None:
+    keys = TOOL_ENV_KEYS if env_keys is None else env_keys
+    override = env.get(keys[tool])
     if override:
         return override if os.path.isfile(override) and os.access(override, os.X_OK) else None
     return shutil.which(tool, path=search_path)
+
+
+def _feature_flags(binaries: Mapping[str, dict[str, Any]]) -> dict[str, bool]:
+    """Derive exact pipeline capabilities from the detected system binaries."""
+    has = lambda name: bool(binaries[name]["available"])
+    return {
+        "pdf_fast": has("pdftotext") and has("pdfinfo"),
+        "pdf_ocr": has("pdftoppm") and has("tesseract"),
+        "pdf_rich": has("docling"),
+        "pdf_audit": has("pdfinfo") and has("pdffonts") and has("pdftotext"),
+        "video_digest": has("docling"),
+        "video_keyframe_ocr": has("docling") and has("tesseract"),
+        "video_asr": has("docling"),
+    }
 
 
 def scan_capabilities(env: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -106,11 +139,26 @@ def scan_capabilities(env: Mapping[str, str] | None = None) -> dict[str, Any]:
                 "version": _probe_version(path) if path else None,
             }
 
+    binaries: dict[str, dict[str, Any]] = {}
+    for name in SYSTEM_TOOLS:
+        path = _resolve_path(name, environment, search_path, SYSTEM_TOOLS)
+        binaries[name] = {
+            "available": path is not None,
+            "path": path,
+            "version": _probe_version(path) if path else None,
+        }
+
     auto = {
         category: next((b for b in backends if tools[category][b]["available"]), None)
         for category, backends in CATEGORIES.items()
     }
-    return {"auto": auto, "tools": tools, "available": available}
+    return {
+        "auto": auto,
+        "tools": tools,
+        "available": available,
+        "binaries": binaries,
+        "capabilities": _feature_flags(binaries),
+    }
 
 
 class CapabilityRegistry:
@@ -146,4 +194,14 @@ class CapabilityRegistry:
             info = category_backends.get(backend)
             if info is not None and info["available"] and info["path"]:
                 return str(info["path"])
+        binary = self._snapshot.get("binaries", {}).get(backend)
+        if binary is not None and binary["available"] and binary["path"]:
+            return str(binary["path"])
         raise BackendUnavailableError(f"Backend not available: {backend}")
+
+    def require(self, binary: str) -> str:
+        """Return the executable path for a required system binary or raise 503."""
+        info = self._snapshot.get("binaries", {}).get(binary)
+        if info is None or not info["available"] or not info["path"]:
+            raise BackendUnavailableError(f"Backend not available: {binary}")
+        return str(info["path"])
