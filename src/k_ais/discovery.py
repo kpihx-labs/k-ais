@@ -78,6 +78,85 @@ DETECTOR_METADATA: dict[str, tuple[str, str]] = {
     "houtini-ai": ("Houtini AI", "Local AI-text detector CLI"),
 }
 
+# Host-agnostic guidance for known background-removal backends. Availability and
+# supported parameters are always probed live from the host CLIs, never assumed.
+NOBG_BACKEND_METADATA: dict[str, dict[str, str]] = {
+    "nobg": {
+        "label": "nobg · FeyNobg Semantic Matting (AI)",
+        "description": (
+            "Semantic alpha matting with a fine-tuned BiRefNet model: recognizes the "
+            "subject first, then estimates transparency around its silhouette."
+        ),
+        "when_to_use": (
+            "Photos, gradients, interior fills, anti-aliased edges, hair, logos and "
+            "illustrations where foreground colors match the background."
+        ),
+        "limitations": (
+            "Slower on CPU; requires PyTorch and downloads a ~200 MB model on first "
+            "use; output is not fully deterministic across devices."
+        ),
+        "speed_hint": "~8-15s XPU / slower CPU",
+    },
+    "bgone": {
+        "label": "bgone · Fast Color Unmixing (Rust CPU)",
+        "description": (
+            "Deterministic least-squares color unmixing that separates a uniform "
+            "background color from the foreground; no ML model and no GPU required."
+        ),
+        "when_to_use": (
+            "Uniform solid-color backgrounds with flat icons, simple logos or graphics "
+            "whose foreground contains no background-colored pixels, especially in batches."
+        ),
+        "limitations": (
+            "Removes matching interior foreground colors; chromatic fringing on "
+            "anti-aliased edges; fails on gradients, textures and photographic backgrounds."
+        ),
+        "speed_hint": "~0.2s CPU",
+    },
+    "rembg": {
+        "label": "rembg · ONNX Semantic Segmentation",
+        "description": (
+            "ONNX Runtime semantic segmentation with selectable pretrained models "
+            "(e.g. u2net, isnet-anime) via the rembg CLI."
+        ),
+        "when_to_use": (
+            "Fallback semantic matting when nobg is absent and an ONNX model is installed."
+        ),
+        "limitations": (
+            "Quality depends heavily on the chosen model; may retain near-background "
+            "interior fills or produce artifacts on line-art logos; downloads model weights."
+        ),
+        "speed_hint": "~1-5s CPU / faster with GPU",
+    },
+}
+
+# Request parameter -> CLI long flag, probed against each backend's live --help.
+_NOBG_PARAM_FLAGS: dict[str, str] = {
+    "device": "--device",
+    "model": "--model",
+    "bg_color": "--bg",
+    "fg_color": "--fg",
+    "bg_threshold": "--bg-threshold",
+    "fg_threshold": "--fg-threshold",
+    "strict": "--strict",
+    "trim": "--trim",
+    "alpha": "--alpha",
+}
+
+# Conservative fallback used only when a backend's --help output cannot be parsed.
+_NOBG_DEFAULT_SUPPORTS: dict[str, dict[str, bool]] = {
+    "nobg": {"device": True},
+    "bgone": {
+        "bg_color": True,
+        "fg_color": True,
+        "bg_threshold": True,
+        "fg_threshold": True,
+        "strict": True,
+        "trim": True,
+    },
+    "rembg": {"model": True, "alpha": True},
+}
+
 # Known Docling Whisper ASR enum values, populated from checkpoint file stems.
 ASR_MODEL_IDS: tuple[str, ...] = (
     "whisper_turbo",
@@ -495,6 +574,39 @@ def _video_schema(environment: Mapping[str, str], flags: Mapping[str, Any]) -> d
     }
 
 
+def _flag_present(help_text: str, flag: str) -> bool:
+    """True when the exact long flag appears (not a longer flag sharing its prefix)."""
+    return bool(re.search(re.escape(flag) + r"(?![\w-])", help_text))
+
+
+def _nobg_backend_help(backend: str, path: str) -> str:
+    """Probe the live help text for a background-removal CLI."""
+    if backend == "nobg":
+        return _probe([path, "remove", "--help"])
+    if backend == "bgone":
+        return _probe([path, "--help"])
+    if backend == "rembg":
+        return _probe([path, "i", "--help"]) or _probe([path, "--help"])
+    return _probe([path, "--help"])
+
+
+def _nobg_backend_supports(
+    backend: str,
+    help_text: str,
+    parsed_help: bool,
+    available: bool,
+) -> dict[str, bool]:
+    if not available:
+        return {param: False for param in _NOBG_PARAM_FLAGS}
+    if parsed_help:
+        return {
+            param: _flag_present(help_text, flag)
+            for param, flag in _NOBG_PARAM_FLAGS.items()
+        }
+    defaults = _NOBG_DEFAULT_SUPPORTS.get(backend, {})
+    return {param: bool(defaults.get(param, False)) for param in _NOBG_PARAM_FLAGS}
+
+
 def _nobg_schema(
     environment: Mapping[str, str],
     search_path: str,
@@ -514,7 +626,7 @@ def _nobg_schema(
                     devices.append(device)
     else:
         devices = ["auto", "cpu", "cuda", "xpu"]
-    supports_model = ("--model" in help_text) if parsed_help else False
+    supports_model = _flag_present(help_text, "--model") if parsed_help else False
     models: list[str] = []
     if supports_model:
         roots: list[Path] = []
@@ -528,6 +640,48 @@ def _nobg_schema(
                 if token and token not in models:
                     models.append(token)
         models.sort()
+
+    # Discover every background-removal backend and its live CLI flags.
+    backend_entries: list[dict[str, Any]] = []
+    for backend in capabilities.CATEGORIES["nobg"]:
+        entry = tools["nobg"].get(backend, {})
+        present = bool(entry.get("available") and entry.get("path"))
+        if not present:
+            backend_help = ""
+        elif backend == "nobg":
+            backend_help = help_text  # already probed above
+        else:
+            backend_help = _nobg_backend_help(backend, str(entry["path"]))
+        metadata = NOBG_BACKEND_METADATA.get(backend, {})
+        backend_entries.append(
+            {
+                "id": backend,
+                "label": metadata.get("label", backend),
+                "description": metadata.get("description", "Background removal backend"),
+                "when_to_use": metadata.get("when_to_use", "See backend documentation"),
+                "limitations": metadata.get("limitations", "Backend-dependent"),
+                "speed_hint": metadata.get("speed_hint", "Hardware-dependent"),
+                "available": present,
+                "supports": _nobg_backend_supports(
+                    backend, backend_help, _is_help(backend_help), present
+                ),
+            }
+        )
+    installed = any(entry["available"] for entry in backend_entries)
+    auto_entry = {
+        "id": "auto",
+        "label": "Auto (first available backend)",
+        "description": "Selects the highest-priority installed background-removal backend.",
+        "when_to_use": "Default choice when no specific engine is required.",
+        "limitations": "The effective backend varies by host depending on installed binaries.",
+        "speed_hint": "Depends on selected backend",
+        "available": installed,
+        "supports": {
+            param: any(entry["supports"].get(param, False) for entry in backend_entries)
+            for param in _NOBG_PARAM_FLAGS
+        },
+    }
+
     return {
         "devices": devices if available else [],
         "default_device": "auto" if available else None,
@@ -537,6 +691,8 @@ def _nobg_schema(
             "model": supports_model and available,
         },
         "source": "nobg remove --help" if parsed_help else None,
+        "backends": [auto_entry, *backend_entries],
+        "default_backend": "auto",
     }
 
 

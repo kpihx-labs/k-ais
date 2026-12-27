@@ -75,12 +75,30 @@ Options:
 │ --device  -d  <str>  Force device: cpu, cuda, xpu (default: auto)
 """
 
+BGONE_HELP = """Usage: bgone [OPTIONS] <PATH>...
+Options:
+  -f, --fg <COLOR>...   Foreground colors
+  -b, --bg <COLOR>      Background color
+  -s, --strict          Strict mode
+      --bg-threshold <FLOAT>
+      --fg-threshold <FLOAT>
+      --trim            Trim output
+"""
+
+REMBG_HELP = """Usage: rembg i [OPTIONS] INPUT_PATH [OUTPUT_PATH]
+Options:
+  -m, --model [MODEL]  The model name
+  -a, --alpha          Produce alpha matte
+"""
+
 BINS = {
     "hex": "/fake/bin/hex",
     "edge-tts": "/fake/bin/edge-tts",
     "tesseract": "/fake/bin/tesseract",
     "confyui": "/fake/bin/confyui",
     "nobg": "/fake/bin/nobg",
+    "bgone": "/fake/bin/bgone",
+    "rembg": "/fake/bin/rembg",
     "uncanny": "/fake/bin/uncanny",
     "lynote-ai": "/fake/bin/lynote-ai",
     "pdftotext": "/fake/bin/pdftotext",
@@ -115,6 +133,10 @@ def install_probes(monkeypatch: pytest.MonkeyPatch, *, available: set[str] | Non
             out = CONFYUI_HELP
         elif tool == "nobg":
             out = NOBG_HELP
+        elif tool == "bgone":
+            out = BGONE_HELP
+        elif tool == "rembg":
+            out = REMBG_HELP
         else:
             out = "tool 1.2.3"
         return SimpleNamespace(stdout=out, stderr="", returncode=0)
@@ -196,6 +218,10 @@ def test_scan_options_discovers_live_schemas(xdg_host: dict[str, Path], monkeypa
     assert schema["video"]["default_asr_model"] == "whisper_turbo"
     assert schema["nobg"]["devices"] == ["auto", "cpu", "cuda", "xpu"]
     assert schema["nobg"]["supports"]["model"] is False
+    assert [b["id"] for b in schema["nobg"]["backends"]] == [
+        "auto", "nobg", "bgone", "rembg"
+    ]
+    assert schema["nobg"]["backends"][2]["supports"]["bg_color"] is True
 
     # No filesystem paths or environment secrets in the schema.
     dumped = json.dumps(schema)

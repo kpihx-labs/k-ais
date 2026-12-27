@@ -6,7 +6,7 @@ After=network.target
 
 [Service]
 Type=simple
-Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 # Optional backend overrides (binary paths, piper model, etc.):
 EnvironmentFile=-%h/.config/k-ais/env
 ExecStart=%h/.local/bin/k-ais serve --host 127.0.0.1 --port 11440

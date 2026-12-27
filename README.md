@@ -11,11 +11,23 @@ No models are bundled or downloaded by this service. Backends are discovered dyn
 | `stt` | `hex`, `whisper` | `hex` if present, else `whisper` |
 | `tts` | `edge-tts`, `piper` | `edge-tts` if present, else `piper` |
 | `ocr` | `tesseract`, `docling` | `tesseract` if present, else `docling` |
-| `nobg` | `nobg` | `nobg` |
+| `nobg` | `nobg`, `bgone`, `rembg` | `nobg` if present, else `bgone`, else `rembg` |
 | `detect` | `uncanny`, `lynote-ai`, `houtini-ai` | `uncanny` if present, else `lynote-ai`, else `houtini-ai` |
 | `image` | `confyui` | `confyui` |
 
 `confyui` handles ComfyUI auto-start and its 30-minute idle watchdog itself. To prevent concurrent calls from spawning competing daemons or fighting over VRAM, `/image/generate` and `/image/edit` share a single `asyncio.Semaphore(1)`.
+
+### Background removal backends
+
+`POST /nobg` is multi-backend and fully dynamic: `schema.nobg.backends` in `GET /capabilities` self-documents every discovered backend with `id`, `label`, `description`, `when_to_use`, `limitations`, `speed_hint`, `available` and live-probed `supports`.
+
+| Backend | Mechanism | Best for | Caveats |
+|---|---|---|---|
+| `nobg` | Semantic AI matting (FeyNobg / BiRefNet) | Photos, gradients, anti-aliased edges, interior fills matching the background | Slower on CPU; PyTorch + ~200 MB model download |
+| `bgone` | Deterministic Rust CPU color unmixing | Uniform solid-color backgrounds, flat icons/graphics, speed and batches | Removes matching interior foreground colors; chromatic fringing on anti-aliased edges; no gradients or photos |
+| `rembg` | ONNX semantic segmentation | Fallback when `nobg` is absent and ONNX models are installed | Model-dependent quality; downloads weights |
+
+`backend=auto` (the default) keeps existing callers behaviorally unchanged: it prefers `nobg`, then `bgone`, then `rembg`. Responses carry an `X-Backend` header naming the backend that actually ran. All files live in an auto-cleaned `tempfile.TemporaryDirectory`; no artifacts persist on disk.
 
 ### PDF and video pipelines
 
@@ -56,7 +68,7 @@ Install the backends you want separately and make sure their executables are on 
 | Variable | Effect |
 |---|---|
 | `K_AIS_EXTRA_PATH` | Additional `PATH` entries prepended during discovery |
-| `K_AIS_<TOOL>_BIN` | Explicit binary path for a tool, e.g. `K_AIS_HEX_BIN`, `K_AIS_EDGE_TTS_BIN`, `K_AIS_PIPER_BIN`, `K_AIS_TESSERACT_BIN`, `K_AIS_DOCLING_BIN`, `K_AIS_PDFTOTEXT_BIN`, `K_AIS_PDFINFO_BIN`, `K_AIS_PDFFONTS_BIN`, `K_AIS_PDFTOPPM_BIN`, `K_AIS_WHISPER_BIN`, `K_AIS_WHISPER_CLI_BIN`, `K_AIS_FFMPEG_BIN`, `K_AIS_NOBG_BIN`, `K_AIS_UNCANNY_BIN`, `K_AIS_LYNOTE_AI_BIN`, `K_AIS_HOUTINI_AI_BIN`, `K_AIS_CONFYUI_BIN` |
+| `K_AIS_<TOOL>_BIN` | Explicit binary path for a tool, e.g. `K_AIS_HEX_BIN`, `K_AIS_EDGE_TTS_BIN`, `K_AIS_PIPER_BIN`, `K_AIS_TESSERACT_BIN`, `K_AIS_DOCLING_BIN`, `K_AIS_PDFTOTEXT_BIN`, `K_AIS_PDFINFO_BIN`, `K_AIS_PDFFONTS_BIN`, `K_AIS_PDFTOPPM_BIN`, `K_AIS_WHISPER_BIN`, `K_AIS_WHISPER_CLI_BIN`, `K_AIS_FFMPEG_BIN`, `K_AIS_NOBG_BIN`, `K_AIS_BGONE_BIN`, `K_AIS_REMBG_BIN`, `K_AIS_UNCANNY_BIN`, `K_AIS_LYNOTE_AI_BIN`, `K_AIS_HOUTINI_AI_BIN`, `K_AIS_CONFYUI_BIN` |
 | `K_AIS_EDGE_VOICE` | Default `edge-tts` voice (`en-US-EmmaMultilingualNeural`) |
 | `K_AIS_HEX_MODEL` | Default `--model` value for `hex` (also shown as `schema.stt.default_model`) |
 | `K_AIS_CONFYUI_DIR` | ComfyUI checkout directory for checkpoint/workflow discovery (falls back to `CONFYUI_DIR`, `XDG_DATA_HOME/confyui/ComfyUI` or `~/.local/share/confyui/ComfyUI`) |
@@ -82,7 +94,7 @@ Install the backends you want separately and make sure their executables are on 
 | `detect` | installed detector binaries | `backends` with `id`, `label`, `description` (`auto` plus installed detectors) |
 | `pdf` | derived binary capability flags | `extract_modes` (`fast`, `ocr`, `rich`), `audit`, `pages_pattern` |
 | `video` | cached Whisper `*.pt` files in `XDG_DATA_HOME/whisper/models/pytorch` or `XDG_CACHE_HOME/whisper` | `asr_models` (`whisper_turbo`, `whisper_small`, `whisper_tiny`, …), `default_asr_model`, `sampling_modes` (`scene`, `fixed`), `ocr_keyframes` |
-| `nobg` | `nobg remove --help` | `devices` (`auto`, `cpu`, `cuda`, `xpu`), `default_device`, `models`, `supports` |
+| `nobg` | `nobg remove --help`, `bgone --help`, `rembg i --help` | legacy `devices` (`auto`, `cpu`, `cuda`, `xpu`), `default_device`, `models`, `supports`; plus `backends` (`id`, `label`, `description`, `when_to_use`, `limitations`, `speed_hint`, `available`, `supports`) and `default_backend` |
 
 ## CLI
 
@@ -117,7 +129,7 @@ curl -s -X POST http://127.0.0.1:11440/capabilities/refresh
 | `POST /tts` | JSON `{"text", "voice"?, "rate"?, "pitch"?, "backend"?}` | `audio/mpeg` (`edge-tts`) or `audio/wav` (`piper`) stream |
 | `POST /stt` | multipart `file`, optional `backend`, `language`, `model` | `{"backend", "text"}` |
 | `POST /ocr` | multipart `file`, optional `backend`, `lang` (`^[a-z0-9_+]+$`) | `{"backend", "text"}` |
-| `POST /nobg` | multipart `file` (image), optional `device`, `model` | `image/png` |
+| `POST /nobg` | multipart `file` (image), optional `backend` (`auto`\|`nobg`\|`bgone`\|`rembg`), `device`, `model`, `bg_color`, `fg_color`, `bg_threshold`, `fg_threshold`, `strict`, `trim`, `alpha` | `image/png` + `X-Backend` header |
 | `POST /detect` | JSON `{"text", "backend"?}` | `{"backend", "result"}` |
 | `POST /image/generate` | JSON or multipart `prompt`, optional `negative`, `width`, `height`, `steps`, `cfg`, `seed`, `sampler`, `scheduler`, `model`, `workflow` (if supported), `timeout` | `image/png` |
 | `POST /image/edit` | multipart `file` (source image) + `prompt`, optional `negative`, `denoise`, `steps`, `cfg`, `seed`, `sampler`, `scheduler`, `model`, `timeout` | `image/png` |
@@ -127,7 +139,7 @@ curl -s -X POST http://127.0.0.1:11440/capabilities/refresh
 | `GET /jobs/{job_id}` | — | JSON: `status` (`queued\|running\|completed\|failed`), `progress`, `elapsed_s`, `result` (`markdown`, `transcript`, `keyframe_count`, `error`, `archive_url`) |
 | `GET /jobs/{job_id}/archive` | — | `application/zip` of referenced PNGs/keyframes and Markdown |
 
-`backend` defaults to `"auto"` on endpoints that accept it. An unavailable or unsupported explicit backend returns HTTP 503; a failing backend process returns HTTP 502. `lang`, `model`, `language`, `rate`, `pitch`, `device`, `mode`, `pages`, `sampling_mode` and `asr_model` are validated before any backend is invoked. Omitted optional parameters fall back to the live defaults in `schema`.
+`backend` defaults to `"auto"` on endpoints that accept it. An unknown explicit backend returns HTTP 400; an unavailable known backend returns HTTP 503; a failing backend process returns HTTP 502. `lang`, `model`, `language`, `rate`, `pitch`, `device`, `bg_color`, `fg_color`, `bg_threshold`, `fg_threshold`, `strict`, `trim`, `alpha`, `mode`, `pages`, `sampling_mode` and `asr_model` are validated before any backend is invoked. Omitted optional parameters fall back to the live defaults in `schema`; backend-specific options are only forwarded when the selected backend advertises support in `schema.nobg.backends`.
 
 Examples:
 
@@ -150,9 +162,17 @@ curl -X POST http://127.0.0.1:11440/tts \
 curl -X POST http://127.0.0.1:11440/ocr \
   -F 'file=@scan.png' -F 'lang=eng'
 
-# Background removal
+# Background removal (auto picks nobg, then bgone, then rembg)
 curl -X POST http://127.0.0.1:11440/nobg \
   -F 'file=@portrait.jpg' -o portrait.png
+
+# Explicit semantic AI matting
+curl -X POST http://127.0.0.1:11440/nobg \
+  -F 'file=@portrait.jpg' -F 'backend=nobg' -F 'device=cpu' -o portrait.png
+
+# Explicit fast Rust color unmixing for solid-color graphics
+curl -X POST http://127.0.0.1:11440/nobg \
+  -F 'file=@icon.png' -F 'backend=bgone' -F 'bg_color=ffffff' -F 'trim=true' -o icon.png
 
 # AI-text detection (auto picks uncanny, lynote-ai or houtini-ai)
 curl -X POST http://127.0.0.1:11440/detect \
@@ -194,7 +214,7 @@ curl -s http://127.0.0.1:11440/jobs/<job_id>/archive -o keyframes.zip
 
 ## Systemd user service
 
-The unit template is at `deploy/k-ais.service`. It binds only `127.0.0.1:11440`, uses `%h` (the user's home directory) instead of any absolute path, and loads optional overrides from `~/.config/k-ais/env`.
+The unit template is at `deploy/k-ais.service`. It binds only `127.0.0.1:11440`, uses `%h` (the user's home directory) instead of any absolute path, includes `%h/.cargo/bin` in `PATH` so Cargo-installed backends such as `bgone` are discovered, and loads optional overrides from `~/.config/k-ais/env`.
 
 ```bash
 mkdir -p ~/.config/systemd/user ~/.config/k-ais
@@ -233,7 +253,7 @@ For access from a device outside the tailnet, use `tailscale funnel --bg 11440` 
 
 Use when GPU/VRAM, microphone access, and heavy local models are available.
 
-1. Install `uv`, the project (`uv tool install .`), and the backends you need: `hex`/`whisper`, `edge-tts`/`piper`, `tesseract`/`docling`, `nobg`, `uncanny`/`lynote-ai`/`houtini-ai`, `confyui`.
+1. Install `uv`, the project (`uv tool install .`), and the backends you need: `hex`/`whisper`, `edge-tts`/`piper`, `tesseract`/`docling`, `nobg`/`bgone`/`rembg`, `uncanny`/`lynote-ai`/`houtini-ai`, `confyui`.
 2. Install and start the systemd user unit as above.
 3. Verify `k-ais capabilities` shows the expected `auto` picks.
 4. Enable `tailscale serve --bg --https=11440 http://127.0.0.1:11440`.

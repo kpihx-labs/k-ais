@@ -58,6 +58,7 @@ _MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,120}$")
 _STT_LANG_RE = re.compile(r"^(?:auto|[a-z]{2,3}(?:-[A-Za-z]{2,8})?)$")
 _RATE_RE = re.compile(r"^[+-]\d{1,3}%$")
 _PITCH_RE = re.compile(r"^[+-]\d{1,3}Hz$")
+_HEX_COLOR_RE = re.compile(r"^#?(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 
 GENERATE_FLAGS: dict[str, tuple[str, type]] = {
     "negative": ("--negative", str),
@@ -238,6 +239,38 @@ def _image_timeout(fields: dict[str, str]) -> float:
         return max(_DEFAULT_TIMEOUT, float(raw) + 90.0)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid value for 'timeout'") from exc
+
+
+def _hex_color(value: str | None, name: str) -> str | None:
+    if value is None or not value.strip():
+        return None
+    cleaned = value.strip()
+    if not _HEX_COLOR_RE.fullmatch(cleaned):
+        raise HTTPException(status_code=400, detail=f"Invalid '{name}' value (expected hex color)")
+    return cleaned.lstrip("#")
+
+
+def _unit_float(value: str | None, name: str) -> str | None:
+    if value is None or not value.strip():
+        return None
+    try:
+        parsed = float(value.strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid '{name}' value") from exc
+    if not 0.0 <= parsed <= 1.0:
+        raise HTTPException(status_code=400, detail=f"Value for '{name}' out of range (0.0-1.0)")
+    return str(parsed)
+
+
+def _bool_form(value: str | None, name: str) -> bool:
+    if value is None or not value.strip():
+        return False
+    cleaned = value.strip().lower()
+    if cleaned in ("1", "true", "yes", "on"):
+        return True
+    if cleaned in ("0", "false", "no", "off"):
+        return False
+    raise HTTPException(status_code=400, detail=f"Invalid '{name}' value")
 
 
 async def _parse_image_request(
@@ -588,31 +621,81 @@ def create_app() -> FastAPI:
     @app.post("/nobg")
     async def nobg(
         file: UploadFile = File(...),
-        backend: Literal["auto", "nobg"] = Form("auto"),
+        backend: str = Form("auto"),
         device: str | None = Form(None),
         model: str | None = Form(None),
+        bg_color: str | None = Form(None),
+        fg_color: str | None = Form(None),
+        bg_threshold: str | None = Form(None),
+        fg_threshold: str | None = Form(None),
+        strict: str | None = Form(None),
+        trim: str | None = Form(None),
+        alpha: str | None = Form(None),
     ) -> Response:
-        selected = state.capabilities.resolve("nobg", backend)
+        selected = state.capabilities.resolve("nobg", backend.strip().lower())
         path = state.capabilities.path(selected)
         schema = (await _schema(state))["nobg"]
-        supports = schema["supports"]
-        if device is not None:
-            device = device.strip()
-            if schema["devices"] and device not in schema["devices"]:
-                raise HTTPException(status_code=400, detail="Invalid 'device' value")
-        if model is not None and not _MODEL_TOKEN_RE.fullmatch(model.strip()):
-            raise HTTPException(status_code=400, detail="Invalid 'model' value")
+        backend_meta = next(
+            (entry for entry in schema.get("backends", []) if entry["id"] == selected), {}
+        )
+        supports = backend_meta.get("supports", schema["supports"])
+
+        bg_hex = _hex_color(bg_color, "bg_color")
+        fg_hex = _hex_color(fg_color, "fg_color")
+        bg_snap = _unit_float(bg_threshold, "bg_threshold")
+        fg_sim = _unit_float(fg_threshold, "fg_threshold")
+        use_strict = _bool_form(strict, "strict")
+        use_trim = _bool_form(trim, "trim")
+        use_alpha = _bool_form(alpha, "alpha")
+
+        if selected == "nobg":
+            if device is not None:
+                device = device.strip()
+                if schema["devices"] and device not in schema["devices"]:
+                    raise HTTPException(status_code=400, detail="Invalid 'device' value")
+            if model is not None and not _MODEL_TOKEN_RE.fullmatch(model.strip()):
+                raise HTTPException(status_code=400, detail="Invalid 'model' value")
+
         async with _temp_upload(file, ".png") as source:
             output = source.with_name("output.png")
-            cmd = [path, "remove", str(source), "--output", str(output)]
-            if device and supports.get("device"):
-                cmd.extend(["--device", device])
-            if model and supports.get("model"):
-                cmd.extend(["--model", model.strip()])
+            if selected == "bgone":
+                # bgone treats the second positional as the exact output file.
+                cmd = [path]
+                if bg_hex and supports.get("bg_color"):
+                    cmd.extend(["--bg", bg_hex])
+                if fg_hex and supports.get("fg_color"):
+                    cmd.extend(["--fg", fg_hex])
+                if bg_snap and supports.get("bg_threshold"):
+                    cmd.extend(["--bg-threshold", bg_snap])
+                if fg_sim and supports.get("fg_threshold"):
+                    cmd.extend(["--fg-threshold", fg_sim])
+                if use_strict and supports.get("strict"):
+                    cmd.append("--strict")
+                if use_trim and supports.get("trim"):
+                    cmd.append("--trim")
+                cmd.extend([str(source), str(output)])
+            elif selected == "rembg":
+                cmd = [path, "i", str(source), str(output)]
+                if model and supports.get("model"):
+                    if not _MODEL_TOKEN_RE.fullmatch(model.strip()):
+                        raise HTTPException(status_code=400, detail="Invalid 'model' value")
+                    cmd.extend(["--model", model.strip()])
+                if use_alpha and supports.get("alpha"):
+                    cmd.append("--alpha")
+            else:
+                cmd = [path, "remove", str(source), "--output", str(output)]
+                if device and schema["supports"].get("device"):
+                    cmd.extend(["--device", device])
+                if model and schema["supports"].get("model"):
+                    cmd.extend(["--model", model.strip()])
             await run_process(cmd)
             if not output.is_file():
-                raise BackendExecutionError("nobg did not produce an output image")
-            return Response(content=output.read_bytes(), media_type="image/png")
+                raise BackendExecutionError(f"{selected} did not produce an output image")
+            return Response(
+                content=output.read_bytes(),
+                media_type="image/png",
+                headers={"X-Backend": selected},
+            )
 
     @app.post("/detect")
     async def detect(payload: DetectRequest) -> dict[str, Any]:
