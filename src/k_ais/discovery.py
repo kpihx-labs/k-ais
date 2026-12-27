@@ -78,6 +78,34 @@ DETECTOR_METADATA: dict[str, tuple[str, str]] = {
     "houtini-ai": ("Houtini AI", "Local AI-text detector CLI"),
 }
 
+# Host-agnostic per-detector guidance; availability is always probed live.
+DETECTOR_GUIDANCE: dict[str, dict[str, str]] = {
+    "auto": {
+        "description": "First available detector in preference order: uncanny, lynote-ai, houtini-ai.",
+        "when_to_use": "Default choice when no specific detector is required.",
+        "limitations": "Effective detector varies by host; speed and constraints follow the selected backend.",
+        "speed_hint": "Depends on selected backend",
+    },
+    "uncanny": {
+        "description": "Local statistical and linguistic AI-text detector.",
+        "when_to_use": "Fast CI triage and high-volume screening of short-to-medium prose.",
+        "limitations": "Statistical signals can be fooled by edited or domain-specific text.",
+        "speed_hint": "~8ms",
+    },
+    "lynote-ai": {
+        "description": "Local long-form AI-text detector CLI.",
+        "when_to_use": "High-confidence verification of long-form literature and essays.",
+        "limitations": "Requires >=80 words; reported 0% false positives on literature; needs longer text than uncanny.",
+        "speed_hint": "~1-5s",
+    },
+    "houtini-ai": {
+        "description": "Local XPU neural AI-text classifier CLI.",
+        "when_to_use": "Deeper neural classification when XPU acceleration is available.",
+        "limitations": "Requires the XPU neural runtime and model weights; too slow for tight CI loops.",
+        "speed_hint": "~15-20s XPU",
+    },
+}
+
 # Host-agnostic guidance for known background-removal backends. Availability and
 # supported parameters are always probed live from the host CLIs, never assumed.
 NOBG_BACKEND_METADATA: dict[str, dict[str, str]] = {
@@ -127,6 +155,194 @@ NOBG_BACKEND_METADATA: dict[str, dict[str, str]] = {
             "interior fills or produce artifacts on line-art logos; downloads model weights."
         ),
         "speed_hint": "~1-5s CPU / faster with GPU",
+    },
+}
+
+# Host-agnostic self-documenting guidance for every schema section. Engine
+# behavior and trade-offs are described here; availability and selectable
+# identifiers always come from the live probes below.
+CAPABILITY_GUIDANCE: dict[str, dict[str, Any]] = {
+    "stt": {
+        "summary": "Local multilingual speech-to-text via hex (e.g. Orukeet) or whisper using installed models.",
+        "when_to_use": (
+            "Transcribe audio or video offline. Use language=auto for mixed or unknown "
+            "languages, or an explicit code (en, fr, ...) when the language is known."
+        ),
+        "limitations": (
+            "Depends on the installed model and audio quality; noise, overlapping speech "
+            "and very short clips reduce accuracy. Larger models are slow on CPU."
+        ),
+        "speed_hint": "~1-5s for short clips on XPU/GPU; slower on CPU",
+        "tips": [
+            "language=auto detects the language; pass an explicit language to avoid misdetection on short or accented audio.",
+            "Common containers (wav, mp3, m4a, ogg, flac, mp4) go to the local engine; 16 kHz mono WAV is the safest input.",
+            "Pick an installed model from schema.models; override the default via the model field or K_AIS_HEX_MODEL.",
+        ],
+    },
+    "tts": {
+        "summary": "Neural speech synthesis via edge-tts with live-discovered multilingual and locale-native voices.",
+        "when_to_use": (
+            "Generate MP3 narration or dialogue. Choose *MultilingualNeural voices for "
+            "mixed-language text and locale-native voices for idiomatic pronunciation."
+        ),
+        "limitations": (
+            "edge-tts needs network access to the synthesis service and its voice catalog "
+            "can change; rate/pitch are only forwarded when the CLI advertises them."
+        ),
+        "speed_hint": "~0.5-2s per sentence (network-bound)",
+        "tips": [
+            "rate and pitch map to SSML prosody as [+-]N% (e.g. +10%) and [+-]NHz (e.g. +2Hz).",
+            "MultilingualNeural voices handle code-switching; locale-native voices sound more idiomatic in their language.",
+            "Keep rate within +-30% and pitch within +-20Hz for natural output; pick from schema.voices / schema.popular_voices.",
+        ],
+    },
+    "ocr": {
+        "summary": "Tesseract OCR on images with discovered language packs and '+' combinations such as eng+fra.",
+        "when_to_use": (
+            "Extract plain text from clean printed scans, screenshots and labels. Use "
+            "eng+fra for bilingual pages or a single language for faster monolingual OCR."
+        ),
+        "limitations": (
+            "Weak on handwriting, skewed or low-contrast scans, dense columns, tables and "
+            "figures. For complex PDFs use POST /pdf/extract with mode=rich (Docling)."
+        ),
+        "speed_hint": "~0.2-2s per page on CPU",
+        "tips": [
+            "Combine installed languages with '+' (e.g. eng+fra); extra packs slow recognition and can add false positives.",
+            "Prefer a single language on monolingual pages for higher accuracy.",
+            "For multi-column PDFs, tables or figures, use mode=rich (Docling) to preserve structure and referenced images.",
+        ],
+    },
+    "image": {
+        "summary": "Local image generation and editing via confyui (ComfyUI) with discovered checkpoints and workflows.",
+        "when_to_use": (
+            "Generate or edit images offline with installed checkpoints; use steps=8 for "
+            "fast composition previews and steps=20 for balanced final quality."
+        ),
+        "limitations": (
+            "Requires ComfyUI and local checkpoints; the first call may auto-start its "
+            "daemon. VRAM limits resolution and concurrent calls are serialized."
+        ),
+        "speed_hint": "~2-10s preview (8 steps) / ~10-30s quality (20 steps) on GPU/XPU",
+        "tips": [
+            "steps=8 for quick previews, steps=20 for final quality; higher steps bring diminishing returns.",
+            "cfg=6-8 is the usual sweet spot; lower for variety, higher for strict prompt adherence.",
+            "512x512 is the native SD1.5 resolution; use 768x768 or 512x768 with architecture-compatible checkpoints.",
+            "Choose an installed checkpoint from schema.models; checkpoints are architecture-specific and should match the workflow.",
+            "Fix seed for reproducible variations and use a negative prompt to suppress artifacts.",
+        ],
+    },
+    "detect": {
+        "summary": "Local AI-text detection; auto picks the highest-priority installed detector (uncanny, lynote-ai, houtini-ai).",
+        "when_to_use": (
+            "Screen prose for AI-generated text: uncanny for fast CI triage, lynote-ai "
+            "for long-form verification, houtini-ai for neural XPU classification."
+        ),
+        "limitations": (
+            "No detector is authoritative on short, heavily edited or mixed-author text; "
+            "results vary by domain and language."
+        ),
+        "speed_hint": "~8ms (uncanny) to ~15-20s (houtini-ai XPU)",
+        "tips": [
+            "lynote-ai requires >=80 words and reports 0% false positives on literature.",
+            "uncanny is statistical/linguistic and runs in ~8ms, suited to fast CI triage.",
+            "houtini-ai is an XPU neural classifier taking ~15-20s per call.",
+        ],
+    },
+    "pdf": {
+        "summary": "PDF extraction with fast (pdftotext), ocr (pdftoppm + tesseract) and rich (Docling) modes, plus metadata/font audit.",
+        "when_to_use": (
+            "Start with fast for digital text, ocr for scanned pages and rich for tables, "
+            "multi-column layouts or figures; use /pdf/audit to check for a text layer."
+        ),
+        "limitations": (
+            "fast fails on image-only PDFs; ocr loses layout; rich is heavier and shares "
+            "the Docling lock with video jobs. pages applies to extraction modes, not audit."
+        ),
+        "speed_hint": "~0.1-1s (fast) / ~1-5s per page (ocr) / ~5-60s+ (rich)",
+        "tips": [
+            "Run /pdf/audit first when unsure whether a PDF has a native text layer (is_scanned heuristic).",
+            "mode=rich returns markdown, tables, json_summary, image_count and archive_url with referenced PNGs (never base64).",
+            "Use pages='2' or '1-4' to limit fast/ocr/rich to a page range.",
+        ],
+    },
+    "video": {
+        "summary": "Async video digest via Docling: sampled keyframes, optional Tesseract keyframe OCR and Whisper ASR transcript.",
+        "when_to_use": (
+            "Extract Markdown, VTT transcript and keyframe PNGs from lectures, demos or "
+            "meetings; use sampling_mode=scene for slide-heavy videos and fixed for steady cadence."
+        ),
+        "limitations": (
+            "Requires docling (and tesseract for ocr_keyframes); XPU/CPU-heavy work is "
+            "serialized with rich PDF extraction. ASR quality depends on audio and cached weights."
+        ),
+        "speed_hint": "~30s-5min+ depending on duration, sampling and ASR model",
+        "tips": [
+            "POST /video/digest returns HTTP 202 with job_id and poll_url; poll GET /jobs/{job_id} until completed or failed.",
+            "Jobs, results and zip archives expire after 1 hour (3600 s TTL); download the archive before expiry.",
+            "Set ocr_keyframes=false to skip Tesseract when keyframes contain little text.",
+        ],
+    },
+    "nobg": {
+        "summary": "Local background removal with auto selection across semantic AI matting (nobg), Rust color unmixing (bgone) and ONNX segmentation (rembg).",
+        "when_to_use": (
+            "Use backend=auto by default; pick nobg for photos and soft edges, bgone "
+            "for solid-color graphics and batches, rembg as a semantic fallback."
+        ),
+        "limitations": (
+            "Quality and supported options are backend-specific; see schema.nobg.backends "
+            "for each engine's limitations and live-probed supports."
+        ),
+        "speed_hint": "~0.2s (bgone) / ~1-5s (rembg) / ~8-15s (nobg)",
+        "tips": [
+            "backend=auto prefers nobg, then bgone, then rembg; the X-Backend response header names the engine that ran.",
+            "Only options advertised in backends[i].supports are forwarded to the selected CLI.",
+            "Pass device (from schema.devices) to nobg when CPU/XPU/CUDA selection matters.",
+        ],
+    },
+}
+
+# Per-mode guidance for PDF extraction and audit; keys match server modes.
+PDF_MODE_GUIDANCE: dict[str, dict[str, str]] = {
+    "fast": {
+        "description": "pdfinfo + pdftotext native text extraction.",
+        "when_to_use": "Digital-born PDFs with a selectable text layer.",
+        "limitations": "Empty or garbled output on scanned PDFs; loses tables and multi-column reading order.",
+        "speed_hint": "~0.1-1s",
+    },
+    "ocr": {
+        "description": "pdftoppm at 300 DPI plus Tesseract per page using the OCR language default.",
+        "when_to_use": "Scanned and image-only PDFs without a text layer.",
+        "limitations": "Slow per page; loses layout, tables and figures; depends on scan contrast and language packs.",
+        "speed_hint": "~1-5s per page CPU",
+    },
+    "rich": {
+        "description": "Docling PDF-to-Markdown/JSON conversion with referenced PNGs and a zip archive.",
+        "when_to_use": "Complex layouts with tables, multi-column pages, figures and structured output.",
+        "limitations": "Heavier model stack; serialized with video Docling runs; returns job_id and archive_url.",
+        "speed_hint": "~5-60s+",
+    },
+}
+
+PDF_AUDIT_GUIDANCE: dict[str, str] = {
+    "description": "pdfinfo + pdffonts + pdftotext metadata, font table and native-text vs scanned heuristic.",
+    "when_to_use": "Decide between fast, ocr and rich extraction; inspect embedded fonts and page count.",
+    "limitations": "Heuristic only; performs no OCR or layout reconstruction.",
+    "speed_hint": "~0.2-1s",
+}
+
+VIDEO_SAMPLING_GUIDANCE: dict[str, dict[str, str]] = {
+    "scene": {
+        "description": "Scene-change based keyframe sampling.",
+        "when_to_use": "Slide decks, screencasts and videos with distinct visual transitions.",
+        "limitations": "Frame count varies with scene density; mostly static videos yield few keyframes.",
+        "speed_hint": "Low overhead; scales with detected scenes",
+    },
+    "fixed": {
+        "description": "Fixed-interval keyframe sampling.",
+        "when_to_use": "Continuous footage or predictable coverage at a steady cadence.",
+        "limitations": "May miss brief transitions or capture near-identical frames.",
+        "speed_hint": "Low overhead; predictable frame count",
     },
 }
 
@@ -189,6 +405,68 @@ _WHISPER_FILE_MAP: dict[str, str] = {
     "large-v3-turbo": "whisper_turbo",
     "turbo": "whisper_turbo",
 }
+
+# Speed/accuracy trade-offs by Whisper model family; native variants share them.
+_ASR_FAMILY_GUIDANCE: dict[str, tuple[str, str, str, str]] = {
+    "turbo": (
+        "Fast large-v3-turbo Whisper checkpoint.",
+        "Default for most videos; best speed/accuracy balance.",
+        "Slightly less accurate than large on noisy audio; requires the turbo checkpoint.",
+        "Fastest high-accuracy option (~1-2x realtime on XPU/GPU)",
+    ),
+    "tiny": (
+        "Smallest Whisper checkpoint.",
+        "Quick drafts, low-resource hosts or language checks.",
+        "Lowest accuracy, especially on accented or noisy speech.",
+        "Fastest, lowest accuracy",
+    ),
+    "base": (
+        "Small Whisper checkpoint.",
+        "Fast CPU drafts when tiny is too inaccurate.",
+        "Lower accuracy on noisy or technical speech.",
+        "Very fast, modest accuracy",
+    ),
+    "small": (
+        "Compact multilingual Whisper checkpoint.",
+        "CPU-only hosts or when turbo is not cached.",
+        "More errors on technical terms and overlapping speakers than turbo/large.",
+        "Fast on CPU; ~2-3x slower than turbo",
+    ),
+    "medium": (
+        "Mid-size Whisper checkpoint.",
+        "Better accuracy than small when turbo is unavailable.",
+        "Noticeably slower and more memory-hungry on CPU.",
+        "Moderate; slower than small/turbo",
+    ),
+    "large": (
+        "Largest standard Whisper checkpoint.",
+        "Highest accuracy for difficult audio when latency is not critical.",
+        "Slowest and most memory-intensive; often little gain over turbo.",
+        "Slowest, highest accuracy",
+    ),
+}
+
+def _build_asr_model_guidance() -> dict[str, dict[str, str]]:
+    result: dict[str, dict[str, str]] = {}
+    for model_id in ASR_MODEL_IDS:
+        family = model_id.removesuffix("_native").removeprefix("whisper_")
+        description, when_to_use, limitations, speed_hint = _ASR_FAMILY_GUIDANCE[family]
+        native_note = " Uses the native Whisper checkpoint format." if model_id.endswith("_native") else ""
+        result[model_id] = {
+            "description": description + native_note,
+            "when_to_use": when_to_use,
+            "limitations": limitations,
+            "speed_hint": speed_hint,
+        }
+    return result
+
+
+ASR_MODEL_GUIDANCE: dict[str, dict[str, str]] = _build_asr_model_guidance()
+
+
+def _guidance(section: str) -> dict[str, Any]:
+    """Return an independent copy of a section's static guidance block."""
+    return copy.deepcopy(CAPABILITY_GUIDANCE[section])
 
 
 def _clean(text: str) -> str:
@@ -270,6 +548,7 @@ def _stt_schema(
 ) -> dict[str, Any]:
     engines = [b for b in capabilities.CATEGORIES["stt"] if tools["stt"][b]["available"]]
     schema: dict[str, Any] = {
+        "guidance": _guidance("stt"),
         "engines": engines,
         "models": [],
         "default_model": None,
@@ -405,6 +684,7 @@ def _tts_schema(
         ]
     popular = [v["id"] for v in voices if v["id"] in CURATED_VOICE_IDS]
     return {
+        "guidance": _guidance("tts"),
         "voices": voices,
         "popular_voices": popular,
         "locales": sorted({v["locale"] for v in voices}),
@@ -439,6 +719,7 @@ def _ocr_schema(
         else ("+".join(languages[:2]) if languages else DEFAULT_OCR_LANG)
     )
     return {
+        "guidance": _guidance("ocr"),
         "languages": languages,
         "combos": combos,
         "default_lang": default_lang,
@@ -508,6 +789,7 @@ def _image_schema(
                 sizes.append(entry)
 
     return {
+        "guidance": _guidance("image"),
         "models": model_list,
         "default_model": default_model,
         "workflows": sorted(workflows),
@@ -522,13 +804,25 @@ def _detect_schema(tools: Mapping[str, Any]) -> dict[str, Any]:
     installed = [b for b in capabilities.CATEGORIES["detect"] if tools["detect"][b]["available"]]
     backends: list[dict[str, str]] = []
     if installed:
-        backends.append(
-            {"id": "auto", "label": "Auto", "description": "First available detector"}
-        )
+        backends.append({"id": "auto", "label": "Auto", **DETECTOR_GUIDANCE["auto"]})
     for name in installed:
-        label, description = DETECTOR_METADATA[name]
-        backends.append({"id": name, "label": label, "description": description})
-    return {"backends": backends, "default_backend": "auto" if installed else None}
+        label = DETECTOR_METADATA[name][0]
+        info = DETECTOR_GUIDANCE[name]
+        backends.append(
+            {
+                "id": name,
+                "label": label,
+                "description": info["description"],
+                "when_to_use": info["when_to_use"],
+                "limitations": info["limitations"],
+                "speed_hint": info["speed_hint"],
+            }
+        )
+    return {
+        "guidance": _guidance("detect"),
+        "backends": backends,
+        "default_backend": "auto" if installed else None,
+    }
 
 
 def _pdf_schema(flags: Mapping[str, Any]) -> dict[str, Any]:
@@ -537,9 +831,13 @@ def _pdf_schema(flags: Mapping[str, Any]) -> dict[str, Any]:
         for mode, flag in (("fast", "pdf_fast"), ("ocr", "pdf_ocr"), ("rich", "pdf_rich"))
         if flags.get(flag)
     ]
+    audit = bool(flags.get("pdf_audit"))
     return {
+        "guidance": _guidance("pdf"),
         "extract_modes": modes,
-        "audit": bool(flags.get("pdf_audit")),
+        "mode_metadata": {mode: copy.deepcopy(PDF_MODE_GUIDANCE[mode]) for mode in modes},
+        "audit": audit,
+        "audit_metadata": copy.deepcopy(PDF_AUDIT_GUIDANCE) if audit else {},
         "pages_pattern": "^[0-9]+(-[0-9]+)?$",
     }
 
@@ -566,9 +864,12 @@ def _video_schema(environment: Mapping[str, str], flags: Mapping[str, Any]) -> d
                     discovered.append(candidate)
     default_model = discovered[0] if discovered else ("whisper_turbo" if flags.get("video_asr") else None)
     return {
+        "guidance": _guidance("video"),
         "asr_models": discovered,
+        "asr_model_metadata": copy.deepcopy(ASR_MODEL_GUIDANCE),
         "default_asr_model": default_model,
         "sampling_modes": ["scene", "fixed"],
+        "sampling_mode_metadata": copy.deepcopy(VIDEO_SAMPLING_GUIDANCE),
         "ocr_keyframes": bool(flags.get("video_keyframe_ocr")),
         "source": "whisper model cache" if discovered else None,
     }
@@ -683,6 +984,7 @@ def _nobg_schema(
     }
 
     return {
+        "guidance": _guidance("nobg"),
         "devices": devices if available else [],
         "default_device": "auto" if available else None,
         "models": models,

@@ -101,6 +101,7 @@ BINS = {
     "rembg": "/fake/bin/rembg",
     "uncanny": "/fake/bin/uncanny",
     "lynote-ai": "/fake/bin/lynote-ai",
+    "houtini-ai": "/fake/bin/houtini-ai",
     "pdftotext": "/fake/bin/pdftotext",
     "pdfinfo": "/fake/bin/pdfinfo",
     "pdffonts": "/fake/bin/pdffonts",
@@ -207,7 +208,7 @@ def test_scan_options_discovers_live_schemas(xdg_host: dict[str, Path], monkeypa
     assert image["supports"]["workflow"] is True
 
     assert [b["id"] for b in schema["detect"]["backends"]] == [
-        "auto", "uncanny", "lynote-ai"
+        "auto", "uncanny", "lynote-ai", "houtini-ai"
     ]
     assert schema["pdf"]["extract_modes"] == ["fast", "ocr", "rich"]
     assert schema["pdf"]["audit"] is True
@@ -252,6 +253,99 @@ def test_scan_options_degrades_gracefully_without_backends(monkeypatch: pytest.M
     assert schema["video"]["asr_models"] == []
     assert schema["video"]["sampling_modes"] == ["scene", "fixed"]
     assert schema["nobg"]["devices"] == []
+
+
+GUIDANCE_TEXT_KEYS = ("summary", "when_to_use", "limitations", "speed_hint")
+OPTION_GUIDANCE_KEYS = ("description", "when_to_use", "limitations", "speed_hint")
+
+
+def assert_guidance(guidance: object) -> None:
+    assert isinstance(guidance, dict)
+    assert {*GUIDANCE_TEXT_KEYS, "tips"} <= set(guidance)
+    for key in GUIDANCE_TEXT_KEYS:
+        assert isinstance(guidance[key], str) and guidance[key].strip()
+    assert isinstance(guidance["tips"], list) and guidance["tips"]
+    assert all(isinstance(tip, str) and tip.strip() for tip in guidance["tips"])
+
+
+def assert_option_guidance(entry: object) -> None:
+    assert isinstance(entry, dict)
+    for key in OPTION_GUIDANCE_KEYS:
+        assert isinstance(entry[key], str) and entry[key].strip()
+
+
+@pytest.mark.parametrize("available", [None, set()])
+def test_all_schema_sections_expose_guidance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, available: set[str] | None
+):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    install_probes(monkeypatch, available=available)
+
+    schema = scan_options()
+    assert set(schema) == {
+        "stt", "tts", "ocr", "image", "detect", "pdf", "video", "nobg"
+    }
+    for section, data in schema.items():
+        assert_guidance(data["guidance"])
+
+    # Section guidance carries concrete, host-agnostic usage hints.
+    assert "auto" in schema["stt"]["guidance"]["when_to_use"]
+    assert "wav" in " ".join(schema["stt"]["guidance"]["tips"]).lower()
+    assert "MultilingualNeural" in " ".join(schema["tts"]["guidance"]["tips"])
+    assert "SSML" in " ".join(schema["tts"]["guidance"]["tips"])
+    assert "eng+fra" in schema["ocr"]["guidance"]["when_to_use"]
+    assert "mode=rich" in schema["ocr"]["guidance"]["limitations"]
+    image_tips = " ".join(schema["image"]["guidance"]["tips"])
+    assert "steps=8" in image_tips and "steps=20" in image_tips
+    assert "cfg=6-8" in image_tips and "512x512" in image_tips
+    video_tips = " ".join(schema["video"]["guidance"]["tips"])
+    assert "202" in video_tips and "1 hour" in video_tips
+
+    # Detector entries: auto plus every installed detector.
+    detectors = {entry["id"]: entry for entry in schema["detect"]["backends"]}
+    for entry in detectors.values():
+        assert_option_guidance(entry)
+    if available is None:
+        assert set(detectors) == {"auto", "uncanny", "lynote-ai", "houtini-ai"}
+        assert "8ms" in detectors["uncanny"]["speed_hint"]
+        assert ">=80 words" in detectors["lynote-ai"]["limitations"]
+        assert "0% false positives" in detectors["lynote-ai"]["limitations"]
+        assert "XPU" in detectors["houtini-ai"]["speed_hint"]
+        assert "15-20s" in detectors["houtini-ai"]["speed_hint"]
+    else:
+        assert detectors == {}
+
+    # PDF modes and audit metadata track live availability.
+    pdf = schema["pdf"]
+    assert set(pdf["mode_metadata"]) == set(pdf["extract_modes"])
+    for entry in pdf["mode_metadata"].values():
+        assert_option_guidance(entry)
+    if available is None:
+        assert set(pdf["mode_metadata"]) == {"fast", "ocr", "rich"}
+        assert_option_guidance(pdf["audit_metadata"])
+    else:
+        assert pdf["audit_metadata"] == {}
+
+    # Video sampling modes and ASR model trade-offs are always documented.
+    video = schema["video"]
+    assert set(video["sampling_mode_metadata"]) == set(video["sampling_modes"])
+    for entry in video["sampling_mode_metadata"].values():
+        assert_option_guidance(entry)
+    for model_id in ("whisper_turbo", "whisper_small", "whisper_tiny"):
+        assert_option_guidance(video["asr_model_metadata"][model_id])
+    assert set(video["asr_models"]) <= set(video["asr_model_metadata"])
+
+    # Existing nobg backend metadata stays intact and complete.
+    nobg_backends = {entry["id"]: entry for entry in schema["nobg"]["backends"]}
+    assert set(nobg_backends) == {"auto", "nobg", "bgone", "rembg"}
+    for entry in nobg_backends.values():
+        assert_option_guidance(entry)
+        assert isinstance(entry["available"], bool)
+        assert isinstance(entry["supports"], dict)
+    assert nobg_backends["nobg"]["label"] == "nobg · FeyNobg Semantic Matting (AI)"
+    assert nobg_backends["bgone"]["speed_hint"] == "~0.2s CPU"
+    assert nobg_backends["rembg"]["label"] == "rembg · ONNX Semantic Segmentation"
 
 
 def test_options_cache_ttl_and_bypass(monkeypatch: pytest.MonkeyPatch, xdg_host: dict[str, Path]):
@@ -301,6 +395,7 @@ def test_capabilities_schema_caching_and_refresh_bypass(
     with TestClient(server.create_app()) as client:
         first = client.get("/capabilities").json()
         assert first["schema"] == first["options"]
+        assert_guidance(first["schema"]["ocr"]["guidance"])
         assert first["schema"]["ocr"]["default_lang"] == "eng+fra"
         assert first["schema"]["stt"]["default_model"] == "orukeet"
 

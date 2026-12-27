@@ -83,18 +83,18 @@ Install the backends you want separately and make sure their executables are on 
 
 ### Live option schema
 
-`GET /capabilities` includes `schema` (also exposed as `options`) discovered live from the host CLIs and XDG directories. The structured block is cached for 30 seconds; `GET /capabilities?refresh=true` or `POST /capabilities/refresh` forces a fresh probe. Schema values contain only option identifiers, labels and safe numeric ranges — no filesystem paths or secrets.
+`GET /capabilities` includes `schema` (also exposed as `options`) discovered live from the host CLIs and XDG directories. The structured block is cached for 30 seconds; `GET /capabilities?refresh=true` or `POST /capabilities/refresh` forces a fresh probe. Schema values contain only option identifiers, labels, host-agnostic `guidance` and safe numeric ranges — no filesystem paths or secrets. Every schema section exposes a `guidance` object (`summary`, `when_to_use`, `limitations`, `speed_hint`, `tips`), and per-option/mode metadata documents detector backends, PDF modes/audit and video sampling/ASR models.
 
 | Key | Live discovery source | Contents |
 |---|---|---|
-| `stt` | `hex transcribe --help`, `hex model list --json`, `XDG_DATA_HOME/hex/models` (`*.gguf`, `*.bin`) | `engines`, `models`, `default_model`, `languages` (`auto`, `fr`, `en`, …), `supports.model` / `supports.language` |
-| `tts` | `edge-tts --list-voices`, `edge-tts --help` | `voices` (`id`, `label`, `gender`, `locale`) with curated `popular_voices` fallback, `locales`, `default_voice`, `rate` / `pitch` ranges and formats |
-| `ocr` | `tesseract --list-langs` | `languages`, `combos` (`eng+fra` when both exist), `default_lang`, `pattern` (`^[a-z0-9_+]+$`) |
-| `image` | `confyui generate --help`, ComfyUI `models/checkpoints` and `workflows` dirs | `models`, `default_model`, `workflows`, `sizes`, `steps`, feature `supports` (`--workflow` only when advertised) |
-| `detect` | installed detector binaries | `backends` with `id`, `label`, `description` (`auto` plus installed detectors) |
-| `pdf` | derived binary capability flags | `extract_modes` (`fast`, `ocr`, `rich`), `audit`, `pages_pattern` |
-| `video` | cached Whisper `*.pt` files in `XDG_DATA_HOME/whisper/models/pytorch` or `XDG_CACHE_HOME/whisper` | `asr_models` (`whisper_turbo`, `whisper_small`, `whisper_tiny`, …), `default_asr_model`, `sampling_modes` (`scene`, `fixed`), `ocr_keyframes` |
-| `nobg` | `nobg remove --help`, `bgone --help`, `rembg i --help` | legacy `devices` (`auto`, `cpu`, `cuda`, `xpu`), `default_device`, `models`, `supports`; plus `backends` (`id`, `label`, `description`, `when_to_use`, `limitations`, `speed_hint`, `available`, `supports`) and `default_backend` |
+| `stt` | `hex transcribe --help`, `hex model list --json`, `XDG_DATA_HOME/hex/models` (`*.gguf`, `*.bin`) | `guidance`, `engines`, `models`, `default_model`, `languages` (`auto`, `fr`, `en`, …), `supports.model` / `supports.language` |
+| `tts` | `edge-tts --list-voices`, `edge-tts --help` | `guidance`, `voices` (`id`, `label`, `gender`, `locale`) with curated `popular_voices` fallback, `locales`, `default_voice`, `rate` / `pitch` ranges and formats |
+| `ocr` | `tesseract --list-langs` | `guidance`, `languages`, `combos` (`eng+fra` when both exist), `default_lang`, `pattern` (`^[a-z0-9_+]+$`) |
+| `image` | `confyui generate --help`, ComfyUI `models/checkpoints` and `workflows` dirs | `guidance`, `models`, `default_model`, `workflows`, `sizes`, `steps`, feature `supports` (`--workflow` only when advertised) |
+| `detect` | installed detector binaries | `guidance`, `backends` (`auto` plus installed detectors) with `id`, `label`, `description`, `when_to_use`, `limitations`, `speed_hint` |
+| `pdf` | derived binary capability flags | `guidance`, `extract_modes` (`fast`, `ocr`, `rich`), `mode_metadata`, `audit`, `audit_metadata`, `pages_pattern` |
+| `video` | cached Whisper `*.pt` files in `XDG_DATA_HOME/whisper/models/pytorch` or `XDG_CACHE_HOME/whisper` | `guidance`, `asr_models` (`whisper_turbo`, `whisper_small`, `whisper_tiny`, …), `asr_model_metadata`, `default_asr_model`, `sampling_modes` (`scene`, `fixed`), `sampling_mode_metadata`, `ocr_keyframes` |
+| `nobg` | `nobg remove --help`, `bgone --help`, `rembg i --help` | `guidance`, legacy `devices` (`auto`, `cpu`, `cuda`, `xpu`), `default_device`, `models`, `supports`; plus `backends` (`id`, `label`, `description`, `when_to_use`, `limitations`, `speed_hint`, `available`, `supports`) and `default_backend` |
 
 ## CLI
 
