@@ -12,6 +12,7 @@ Thin orchestration layer over already-installed local CLIs. The service owns no 
 src/k_ais/
 ├── __init__.py       # package version
 ├── capabilities.py   # live PATH/env backend discovery and 'auto' selection
+├── discovery.py      # live CLI/XDG option schemas and brief OptionsCache
 ├── jobs.py           # TTL-bound filesystem job store (/var/tmp/k-ais-jobs)
 ├── pdf_video.py      # parsers for pdfinfo, pdffonts, Docling JSON, WebVTT
 ├── server.py         # FastAPI app and backend adapters
@@ -20,6 +21,7 @@ deploy/
 └── k-ais.service     # agnostic systemd user unit template
 tests/
 ├── test_k_ais.py      # mocked subprocess / discovery / selection tests
+├── test_discovery.py  # option schema, cache and optional parameter tests
 └── test_pdf_video.py  # PDF, video job, archive and TTL tests
 ```
 
@@ -27,7 +29,7 @@ tests/
 
 - `uv` only — never `pip`.
 - No hardcoded absolute paths or machine-specific assumptions; detection is always live via PATH and `K_AIS_*` environment overrides.
-- Never expose environment dumps, tokens or secrets through `/capabilities` or error messages.
+- Never expose environment dumps, tokens, secrets or personal filesystem paths through `/capabilities` (including `schema`/`options`) or error messages; discover model/asset dirs via `XDG_*` or `$HOME` at runtime.
 - Never use `shell=True`; always pass argument lists to subprocesses.
 - Image generation and editing share one `asyncio.Semaphore(1)` so the underlying daemon's auto-start and idle watchdog own VRAM lifecycle; Docling PDF-rich and video runs share a separate `asyncio.Semaphore(1)` for XPU serialization.
 - Always export images with `--image-export-mode referenced` (never `embedded` base64).

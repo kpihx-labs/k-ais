@@ -9,6 +9,7 @@ import sys
 import uvicorn
 
 from k_ais.capabilities import scan_capabilities
+from k_ais.discovery import OptionsCache
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -27,7 +28,9 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run("k_ais.server:app", host=args.host, port=args.port)
         return 0
     if args.command == "capabilities":
-        print(json.dumps(scan_capabilities(), indent=2))
+        snapshot = scan_capabilities()
+        schema = OptionsCache().get(refresh=args.refresh, snapshot=snapshot)
+        print(json.dumps({**snapshot, "schema": schema, "options": schema}, indent=2))
         return 0
     parser.error(f"Unknown command: {args.command}")
     return 2

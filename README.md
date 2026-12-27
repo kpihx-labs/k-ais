@@ -2,7 +2,7 @@
 
 Agnostic local AI microservice. One HTTP API over the local CLI tools you already have: speech-to-text, text-to-speech, OCR, PDF extraction/audit, async video digest, background removal, AI-text detection, and image generation/editing.
 
-No models are bundled or downloaded by this service. Backends are discovered dynamically from `PATH` and optional `K_AIS_*` environment overrides at startup and on every capabilities refresh. Install only the backends you need on each host; the API reports what is actually available.
+No models are bundled or downloaded by this service. Backends are discovered dynamically from `PATH` and optional `K_AIS_*` environment overrides at startup and on every capabilities refresh. Install only the backends you need on each host; the API reports what is actually available, including a live structured `schema` of selectable models, voices, languages, sizes and modes.
 
 ## Supported backends
 
@@ -58,12 +58,31 @@ Install the backends you want separately and make sure their executables are on 
 | `K_AIS_EXTRA_PATH` | Additional `PATH` entries prepended during discovery |
 | `K_AIS_<TOOL>_BIN` | Explicit binary path for a tool, e.g. `K_AIS_HEX_BIN`, `K_AIS_EDGE_TTS_BIN`, `K_AIS_PIPER_BIN`, `K_AIS_TESSERACT_BIN`, `K_AIS_DOCLING_BIN`, `K_AIS_PDFTOTEXT_BIN`, `K_AIS_PDFINFO_BIN`, `K_AIS_PDFFONTS_BIN`, `K_AIS_PDFTOPPM_BIN`, `K_AIS_WHISPER_BIN`, `K_AIS_WHISPER_CLI_BIN`, `K_AIS_FFMPEG_BIN`, `K_AIS_NOBG_BIN`, `K_AIS_UNCANNY_BIN`, `K_AIS_LYNOTE_AI_BIN`, `K_AIS_HOUTINI_AI_BIN`, `K_AIS_CONFYUI_BIN` |
 | `K_AIS_EDGE_VOICE` | Default `edge-tts` voice (`en-US-EmmaMultilingualNeural`) |
+| `K_AIS_HEX_MODEL` | Default `--model` value for `hex` (also shown as `schema.stt.default_model`) |
+| `K_AIS_CONFYUI_DIR` | ComfyUI checkout directory for checkpoint/workflow discovery (falls back to `CONFYUI_DIR`, `XDG_DATA_HOME/confyui/ComfyUI` or `~/.local/share/confyui/ComfyUI`) |
 | `K_AIS_PIPER_MODEL` | Default `piper` `.onnx` model path; a `voice` value passed to `/tts` overrides it |
 | `K_AIS_WHISPER_MODEL` | Optional `--model` value for `whisper` |
 | `K_AIS_JOB_DIR` | Job/artefacts directory for PDF rich and video jobs (default `/var/tmp/k-ais-jobs`) |
 | `K_AIS_JOB_TTL` | Job and artefact retention in seconds (default `3600`) |
 
-`/capabilities` returns only tool names, `available`, `path` and a sanitized `version` string — never environment dumps, tokens or secrets. It also reports a live `binaries` map (including `pdftotext`, `pdfinfo`, `pdffonts`, `pdftoppm`, `tesseract`, `docling`, `whisper`, `whisper-cli`, `ffmpeg`) and derived `capabilities` booleans (`pdf_fast`, `pdf_ocr`, `pdf_rich`, `pdf_audit`, `video_digest`, `video_keyframe_ocr`, `video_asr`).
+`XDG_DATA_HOME` and `XDG_CACHE_HOME` (or their `~/.local/share` and `~/.cache` defaults) are used to discover installed Hex models, ComfyUI checkpoints/workflows and cached Whisper `.pt` weights without hardcoded paths.
+
+`/capabilities` returns tool names, `available`, `path` and a sanitized `version` string — never environment dumps, tokens or secrets. It also reports a live `binaries` map (including `pdftotext`, `pdfinfo`, `pdffonts`, `pdftoppm`, `tesseract`, `docling`, `whisper`, `whisper-cli`, `ffmpeg`) and derived `capabilities` booleans (`pdf_fast`, `pdf_ocr`, `pdf_rich`, `pdf_audit`, `video_digest`, `video_keyframe_ocr`, `video_asr`).
+
+### Live option schema
+
+`GET /capabilities` includes `schema` (also exposed as `options`) discovered live from the host CLIs and XDG directories. The structured block is cached for 30 seconds; `GET /capabilities?refresh=true` or `POST /capabilities/refresh` forces a fresh probe. Schema values contain only option identifiers, labels and safe numeric ranges — no filesystem paths or secrets.
+
+| Key | Live discovery source | Contents |
+|---|---|---|
+| `stt` | `hex transcribe --help`, `hex model list --json`, `XDG_DATA_HOME/hex/models` (`*.gguf`, `*.bin`) | `engines`, `models`, `default_model`, `languages` (`auto`, `fr`, `en`, …), `supports.model` / `supports.language` |
+| `tts` | `edge-tts --list-voices`, `edge-tts --help` | `voices` (`id`, `label`, `gender`, `locale`) with curated `popular_voices` fallback, `locales`, `default_voice`, `rate` / `pitch` ranges and formats |
+| `ocr` | `tesseract --list-langs` | `languages`, `combos` (`eng+fra` when both exist), `default_lang`, `pattern` (`^[a-z0-9_+]+$`) |
+| `image` | `confyui generate --help`, ComfyUI `models/checkpoints` and `workflows` dirs | `models`, `default_model`, `workflows`, `sizes`, `steps`, feature `supports` (`--workflow` only when advertised) |
+| `detect` | installed detector binaries | `backends` with `id`, `label`, `description` (`auto` plus installed detectors) |
+| `pdf` | derived binary capability flags | `extract_modes` (`fast`, `ocr`, `rich`), `audit`, `pages_pattern` |
+| `video` | cached Whisper `*.pt` files in `XDG_DATA_HOME/whisper/models/pytorch` or `XDG_CACHE_HOME/whisper` | `asr_models` (`whisper_turbo`, `whisper_small`, `whisper_tiny`, …), `default_asr_model`, `sampling_modes` (`scene`, `fixed`), `ocr_keyframes` |
+| `nobg` | `nobg remove --help` | `devices` (`auto`, `cpu`, `cuda`, `xpu`), `default_device`, `models`, `supports` |
 
 ## CLI
 
@@ -83,23 +102,24 @@ curl -s http://127.0.0.1:11440/health
 # {"status":"ok"}
 
 curl -s http://127.0.0.1:11440/capabilities
-# {"auto":{...},"tools":{...},"available":[...]}
+# {"auto":{...},"tools":{...},"available":[...],"schema":{...},"options":{...}}
 
-# Force a fresh probe
+# Force a fresh probe (also bypasses the 30 s option-schema cache)
+curl -s 'http://127.0.0.1:11440/capabilities?refresh=true'
 curl -s -X POST http://127.0.0.1:11440/capabilities/refresh
 ```
 
 | Method & path | Input | Output |
 |---|---|---|
 | `GET /health` | — | `{"status": "ok"}` |
-| `GET /capabilities` | — | live tool map, `auto` selections, paths, versions |
+| `GET /capabilities` | optional `?refresh=true` | live tool map, `auto` selections, paths, versions and `schema` / `options` |
 | `POST /capabilities/refresh` | — | re-probes and returns the same map |
-| `POST /tts` | JSON `{"text", "voice"?, "backend"?}` | `audio/mpeg` (`edge-tts`) or `audio/wav` (`piper`) stream |
-| `POST /stt` | multipart `file`, optional `backend`, `language` | `{"backend", "text"}` |
-| `POST /ocr` | multipart `file`, optional `backend`, `lang` | `{"backend", "text"}` |
-| `POST /nobg` | multipart `file` (image) | `image/png` |
+| `POST /tts` | JSON `{"text", "voice"?, "rate"?, "pitch"?, "backend"?}` | `audio/mpeg` (`edge-tts`) or `audio/wav` (`piper`) stream |
+| `POST /stt` | multipart `file`, optional `backend`, `language`, `model` | `{"backend", "text"}` |
+| `POST /ocr` | multipart `file`, optional `backend`, `lang` (`^[a-z0-9_+]+$`) | `{"backend", "text"}` |
+| `POST /nobg` | multipart `file` (image), optional `device`, `model` | `image/png` |
 | `POST /detect` | JSON `{"text", "backend"?}` | `{"backend", "result"}` |
-| `POST /image/generate` | JSON or multipart `prompt`, optional `negative`, `width`, `height`, `steps`, `cfg`, `seed`, `sampler`, `scheduler`, `model`, `timeout` | `image/png` |
+| `POST /image/generate` | JSON or multipart `prompt`, optional `negative`, `width`, `height`, `steps`, `cfg`, `seed`, `sampler`, `scheduler`, `model`, `workflow` (if supported), `timeout` | `image/png` |
 | `POST /image/edit` | multipart `file` (source image) + `prompt`, optional `negative`, `denoise`, `steps`, `cfg`, `seed`, `sampler`, `scheduler`, `model`, `timeout` | `image/png` |
 | `POST /pdf/extract` | multipart `file` (PDF), `mode=fast\|rich\|ocr`, optional `pages` (`2` or `1-4`) | JSON: `metadata`, `text` (fast/ocr) or `markdown`, `tables`, `json_summary`, `image_count`, `job_id`, `archive_url` (rich) |
 | `POST /pdf/audit` | multipart `file` (PDF) | JSON: `page_count`, `metadata`, `font_count`, `fonts`, `classification`, `is_scanned`, `chars_per_page` |
@@ -107,7 +127,7 @@ curl -s -X POST http://127.0.0.1:11440/capabilities/refresh
 | `GET /jobs/{job_id}` | — | JSON: `status` (`queued\|running\|completed\|failed`), `progress`, `elapsed_s`, `result` (`markdown`, `transcript`, `keyframe_count`, `error`, `archive_url`) |
 | `GET /jobs/{job_id}/archive` | — | `application/zip` of referenced PNGs/keyframes and Markdown |
 
-`backend` defaults to `"auto"` on endpoints that accept it. An unavailable or unsupported explicit backend returns HTTP 503; a failing backend process returns HTTP 502. `mode`, `pages`, `sampling_mode` and `asr_model` are validated before any backend is invoked.
+`backend` defaults to `"auto"` on endpoints that accept it. An unavailable or unsupported explicit backend returns HTTP 503; a failing backend process returns HTTP 502. `lang`, `model`, `language`, `rate`, `pitch`, `device`, `mode`, `pages`, `sampling_mode` and `asr_model` are validated before any backend is invoked. Omitted optional parameters fall back to the live defaults in `schema`.
 
 Examples:
 
@@ -117,9 +137,14 @@ curl -X POST http://127.0.0.1:11440/tts \
   -H 'Content-Type: application/json' \
   -d '{"text":"Hello from the local assistant"}' -o speech.mp3
 
-# Speech to text
+# Speech to text (optional model and language)
 curl -X POST http://127.0.0.1:11440/stt \
-  -F 'file=@recording.wav' -F 'language=en'
+  -F 'file=@recording.wav' -F 'model=orukeet' -F 'language=fr'
+
+# Text to speech with live voice, rate and pitch options
+curl -X POST http://127.0.0.1:11440/tts \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Bonjour","voice":"fr-FR-DeniseNeural","rate":"+10%","pitch":"+2Hz"}' -o speech.mp3
 
 # OCR
 curl -X POST http://127.0.0.1:11440/ocr \

@@ -11,7 +11,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal, Sequence
+from typing import Any, AsyncIterator, Literal, Mapping, Sequence
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -25,6 +25,7 @@ from k_ais.capabilities import (
     CapabilityRegistry,
     UnsupportedBackendError,
 )
+from k_ais.discovery import OptionsCache
 from k_ais.jobs import JobStore
 from k_ais.pdf_video import (
     classify_text,
@@ -52,6 +53,11 @@ _SENSITIVE_RE = re.compile(
     r"(?i)((?:token|key|secret|password|authorization)[\s:=]+)[^\s,;]+"
 )
 _SUFFIX_RE = re.compile(r"[^A-Za-z0-9.]")
+_OCR_LANG_RE = re.compile(r"^[a-z0-9_+]+$")
+_MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,120}$")
+_STT_LANG_RE = re.compile(r"^(?:auto|[a-z]{2,3}(?:-[A-Za-z]{2,8})?)$")
+_RATE_RE = re.compile(r"^[+-]\d{1,3}%$")
+_PITCH_RE = re.compile(r"^[+-]\d{1,3}Hz$")
 
 GENERATE_FLAGS: dict[str, tuple[str, type]] = {
     "negative": ("--negative", str),
@@ -71,6 +77,8 @@ EDIT_FLAGS: dict[str, tuple[str, type]] = {**GENERATE_FLAGS, "denoise": ("--deno
 class TTSRequest(BaseModel):
     text: str
     voice: str | None = None
+    rate: str | None = None
+    pitch: str | None = None
     backend: Literal["auto", "edge-tts", "piper"] = "auto"
 
 
@@ -82,6 +90,7 @@ class DetectRequest(BaseModel):
 @dataclass
 class AppState:
     capabilities: CapabilityRegistry
+    options: OptionsCache = field(default_factory=OptionsCache)
     # Serializes confyui calls so its auto-start and idle watchdog own VRAM.
     image_lock: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
     # Serializes Docling XPU/CPU-heavy runs across rich PDF and video jobs.
@@ -189,8 +198,20 @@ async def stream_process(
     return StreamingResponse(chunks(), media_type=media_type)
 
 
-def _image_flags(fields: dict[str, str], allowed: dict[str, tuple[str, type]]) -> list[str]:
+def _image_flags(
+    fields: dict[str, str],
+    allowed: dict[str, tuple[str, type]],
+    schema: Mapping[str, Any] | None = None,
+) -> list[str]:
     args: list[str] = []
+    bounds = {
+        "width": (64, 4096),
+        "height": (64, 4096),
+        "steps": (
+            int(schema["image"]["steps"]["min"]) if schema else 1,
+            int(schema["image"]["steps"]["max"]) if schema else 100,
+        ),
+    }
     for key, (flag, caster) in allowed.items():
         if key not in fields or fields[key] == "":
             continue
@@ -198,8 +219,25 @@ def _image_flags(fields: dict[str, str], allowed: dict[str, tuple[str, type]]) -
             value = caster(fields[key])
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid value for '{key}'") from exc
+        if key in bounds and not (bounds[key][0] <= value <= bounds[key][1]):
+            raise HTTPException(status_code=400, detail=f"Value for '{key}' out of range")
         args.extend([flag, str(value)])
     return args
+
+
+def _allowed_image_flags(schema: Mapping[str, Any], *, edit: bool = False) -> dict[str, tuple[str, type]]:
+    allowed = dict(EDIT_FLAGS if edit else GENERATE_FLAGS)
+    if schema["image"]["supports"].get("workflow"):
+        allowed["workflow"] = ("--workflow", str)
+    return allowed
+
+
+def _image_timeout(fields: dict[str, str]) -> float:
+    raw = fields.get("timeout", _DEFAULT_TIMEOUT)
+    try:
+        return max(_DEFAULT_TIMEOUT, float(raw) + 90.0)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid value for 'timeout'") from exc
 
 
 async def _parse_image_request(
@@ -259,6 +297,22 @@ async def _pdf_metadata(pdfinfo_bin: str, source: Path) -> dict[str, Any]:
     return metadata
 
 
+async def _schema(state: AppState) -> dict[str, Any]:
+    """Return the briefly cached live option schema."""
+    return await asyncio.to_thread(state.options.get)
+
+
+async def _ocr_lang(state: AppState, lang: str | None = None) -> str:
+    if lang is not None:
+        cleaned = lang.strip()
+        if not _OCR_LANG_RE.fullmatch(cleaned):
+            raise HTTPException(status_code=400, detail="Invalid 'lang' value")
+        return cleaned
+    schema = await _schema(state)
+    default = schema["ocr"].get("default_lang") or _OCR_LANG
+    return default if _OCR_LANG_RE.fullmatch(default) else _OCR_LANG
+
+
 def _schedule(state: AppState, coro: Any) -> asyncio.Task[Any]:
     task = asyncio.create_task(coro)
     state.tasks.add(task)
@@ -286,6 +340,7 @@ async def _run_video_job(
     sampling_mode: str,
     ocr_keyframes: bool,
     asr_model: str,
+    ocr_lang: str,
 ) -> None:
     """Background worker: Docling VideoPipeline -> optional tesseract -> archive."""
     out_dir = source.parent / "out"
@@ -325,7 +380,7 @@ async def _run_video_job(
             state.jobs.update(job_id, progress="ocr")
             for image in artifacts:
                 stdout, _ = await run_process(
-                    [tesseract_bin, str(image), "stdout", "-l", _OCR_LANG], timeout=120.0
+                    [tesseract_bin, str(image), "stdout", "-l", ocr_lang], timeout=120.0
                 )
                 ocr_texts.append(stdout.decode("utf-8", errors="replace").strip())
             sections = [
@@ -380,7 +435,8 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.capabilities.refresh()
+        snapshot = await asyncio.to_thread(state.capabilities.refresh)
+        await asyncio.to_thread(state.options.get, refresh=True, snapshot=snapshot)
         cleanup_task = asyncio.create_task(_cleanup_loop(state.jobs))
         try:
             yield
@@ -395,6 +451,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="k-ais", version="0.1.0", lifespan=lifespan)
     app.state.capabilities = state.capabilities
+    app.state.options = state.options
     app.state.image_lock = state.image_lock
     app.state.docling_lock = state.docling_lock
     app.state.jobs = state.jobs
@@ -417,8 +474,11 @@ def create_app() -> FastAPI:
 
     @app.get("/capabilities")
     @app.post("/capabilities/refresh")
-    async def capabilities() -> dict[str, Any]:
-        return state.capabilities.refresh()
+    async def capabilities(request: Request, refresh: bool = False) -> dict[str, Any]:
+        force = refresh or request.url.path == "/capabilities/refresh"
+        snapshot = await asyncio.to_thread(state.capabilities.refresh)
+        schema = await asyncio.to_thread(state.options.get, refresh=force, snapshot=snapshot)
+        return {**snapshot, "schema": schema, "options": schema}
 
     @app.post("/tts")
     async def tts(payload: TTSRequest) -> StreamingResponse:
@@ -426,16 +486,29 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="text is required")
         backend = state.capabilities.resolve("tts", payload.backend)
         path = state.capabilities.path(backend)
+        schema = await _schema(state)
+        supports = schema["tts"]["supports"]
         voice = payload.voice
         if backend == "edge-tts":
+            chosen_voice = voice or os.environ.get("K_AIS_EDGE_VOICE", DEFAULT_EDGE_VOICE)
+            if not _MODEL_TOKEN_RE.fullmatch(chosen_voice):
+                raise HTTPException(status_code=400, detail="Invalid 'voice' value")
+            if payload.rate is not None and not _RATE_RE.fullmatch(payload.rate.strip()):
+                raise HTTPException(status_code=400, detail="Invalid 'rate' value (expected e.g. +10%)")
+            if payload.pitch is not None and not _PITCH_RE.fullmatch(payload.pitch.strip()):
+                raise HTTPException(status_code=400, detail="Invalid 'pitch' value (expected e.g. +2Hz)")
             cmd = [
                 path,
                 "--text",
                 payload.text,
                 "--voice",
-                voice or os.environ.get("K_AIS_EDGE_VOICE", DEFAULT_EDGE_VOICE),
+                chosen_voice,
                 "--no-progress",
             ]
+            if supports.get("rate", True) and payload.rate is not None:
+                cmd.extend(["--rate", payload.rate.strip()])
+            if supports.get("pitch", True) and payload.pitch is not None:
+                cmd.extend(["--pitch", payload.pitch.strip()])
             return await stream_process(cmd, "audio/mpeg")
 
         # piper reads text from stdin and writes a WAV stream to stdout.
@@ -450,19 +523,35 @@ def create_app() -> FastAPI:
         file: UploadFile = File(...),
         backend: Literal["auto", "hex", "whisper"] = Form("auto"),
         language: str | None = Form(None),
+        model: str | None = Form(None),
     ) -> dict[str, str]:
         selected = state.capabilities.resolve("stt", backend)
         path = state.capabilities.path(selected)
+        schema = await _schema(state)
+        supports = schema["stt"]["supports"]
+        if model is not None and not _MODEL_TOKEN_RE.fullmatch(model.strip()):
+            raise HTTPException(status_code=400, detail="Invalid 'model' value")
+        if language is not None and language.strip() and not _STT_LANG_RE.fullmatch(language.strip()):
+            raise HTTPException(status_code=400, detail="Invalid 'language' value")
+        model = model.strip() if model else None
+        language = language.strip() if language else None
         async with _temp_upload(file) as source:
             if selected == "hex":
                 cmd = [path, "transcribe", str(source)]
+                chosen_model = model or os.environ.get("K_AIS_HEX_MODEL")
+                if chosen_model and supports.get("model", True):
+                    if not _MODEL_TOKEN_RE.fullmatch(chosen_model):
+                        raise HTTPException(status_code=400, detail="Invalid 'model' value")
+                    cmd.extend(["--model", chosen_model])
+                if language and supports.get("language", True):
+                    cmd.extend(["--language", language])
             else:
-                model = os.environ.get("K_AIS_WHISPER_MODEL")
+                chosen_model = model or os.environ.get("K_AIS_WHISPER_MODEL")
                 cmd = [path, str(source), "--output_format", "txt", "--output_dir", str(source.parent)]
-                if model:
-                    cmd.extend(["--model", model])
-            if language:
-                cmd.extend(["--language", language])
+                if chosen_model:
+                    cmd.extend(["--model", chosen_model])
+                if language:
+                    cmd.extend(["--language", language])
             stdout, _ = await run_process(cmd)
             text = stdout.decode("utf-8", errors="replace").strip()
             if selected == "whisper":
@@ -479,11 +568,10 @@ def create_app() -> FastAPI:
     ) -> dict[str, str]:
         selected = state.capabilities.resolve("ocr", backend)
         path = state.capabilities.path(selected)
+        ocr_lang = await _ocr_lang(state, lang)
         async with _temp_upload(file) as source:
             if selected == "tesseract":
-                cmd = [path, str(source), "stdout"]
-                if lang:
-                    cmd.extend(["-l", lang])
+                cmd = [path, str(source), "stdout", "-l", ocr_lang]
                 stdout, _ = await run_process(cmd)
                 text = stdout.decode("utf-8", errors="replace").strip()
             else:
@@ -501,12 +589,27 @@ def create_app() -> FastAPI:
     async def nobg(
         file: UploadFile = File(...),
         backend: Literal["auto", "nobg"] = Form("auto"),
+        device: str | None = Form(None),
+        model: str | None = Form(None),
     ) -> Response:
         selected = state.capabilities.resolve("nobg", backend)
         path = state.capabilities.path(selected)
+        schema = (await _schema(state))["nobg"]
+        supports = schema["supports"]
+        if device is not None:
+            device = device.strip()
+            if schema["devices"] and device not in schema["devices"]:
+                raise HTTPException(status_code=400, detail="Invalid 'device' value")
+        if model is not None and not _MODEL_TOKEN_RE.fullmatch(model.strip()):
+            raise HTTPException(status_code=400, detail="Invalid 'model' value")
         async with _temp_upload(file, ".png") as source:
             output = source.with_name("output.png")
-            await run_process([path, "remove", str(source), "--output", str(output)])
+            cmd = [path, "remove", str(source), "--output", str(output)]
+            if device and supports.get("device"):
+                cmd.extend(["--device", device])
+            if model and supports.get("model"):
+                cmd.extend(["--model", model.strip()])
+            await run_process(cmd)
             if not output.is_file():
                 raise BackendExecutionError("nobg did not produce an output image")
             return Response(content=output.read_bytes(), media_type="image/png")
@@ -538,8 +641,9 @@ def create_app() -> FastAPI:
         prompt = fields.pop("prompt", "").strip()
         if not prompt:
             raise HTTPException(status_code=400, detail="prompt is required")
-        args = _image_flags(fields, GENERATE_FLAGS)
-        timeout = max(_DEFAULT_TIMEOUT, float(fields.get("timeout", _DEFAULT_TIMEOUT)) + 90.0)
+        schema = await _schema(state)
+        args = _image_flags(fields, _allowed_image_flags(schema), schema)
+        timeout = _image_timeout(fields)
 
         with tempfile.TemporaryDirectory(prefix="k-ais-") as directory:
             output = Path(directory) / "output.png"
@@ -560,8 +664,9 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="prompt is required")
         if upload is None:
             raise HTTPException(status_code=400, detail="source image file is required")
-        args = _image_flags(fields, EDIT_FLAGS)
-        timeout = max(_DEFAULT_TIMEOUT, float(fields.get("timeout", _DEFAULT_TIMEOUT)) + 90.0)
+        schema = await _schema(state)
+        args = _image_flags(fields, _allowed_image_flags(schema, edit=True), schema)
+        timeout = _image_timeout(fields)
 
         with tempfile.TemporaryDirectory(prefix="k-ais-") as directory:
             source = Path(directory) / f"source{_safe_suffix(upload.filename, '.png')}"
@@ -599,6 +704,7 @@ def create_app() -> FastAPI:
             pdftoppm_bin = state.capabilities.require("pdftoppm")
             tesseract_bin = state.capabilities.require("tesseract")
             info = state.capabilities.snapshot()["binaries"]["pdfinfo"]
+            ocr_lang = await _ocr_lang(state)
             async with _temp_upload(file, ".pdf") as source:
                 metadata = await _pdf_metadata(info["path"], source) if info["available"] else {}
                 prefix = source.with_name("page")
@@ -609,7 +715,7 @@ def create_app() -> FastAPI:
                 texts: list[str] = []
                 for image in images:
                     stdout, _ = await run_process(
-                        [tesseract_bin, str(image), "stdout", "-l", _OCR_LANG]
+                        [tesseract_bin, str(image), "stdout", "-l", ocr_lang]
                     )
                     texts.append(stdout.decode("utf-8", errors="replace").strip())
             return {
@@ -716,6 +822,7 @@ def create_app() -> FastAPI:
     ) -> JSONResponse:
         docling_bin = state.capabilities.require("docling")
         tesseract_bin = state.capabilities.require("tesseract") if ocr_keyframes else None
+        ocr_lang = await _ocr_lang(state) if ocr_keyframes else _OCR_LANG
         job = state.jobs.create("video")
         job_id = job["job_id"]
         source = await _save_upload(file, state.jobs.workdir(job_id), ".mp4")
@@ -730,6 +837,7 @@ def create_app() -> FastAPI:
                 sampling_mode=sampling_mode,
                 ocr_keyframes=ocr_keyframes,
                 asr_model=asr_model,
+                ocr_lang=ocr_lang,
             ),
         )
         return JSONResponse(
