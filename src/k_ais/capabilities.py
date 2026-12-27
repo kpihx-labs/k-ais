@@ -19,7 +19,7 @@ CATEGORIES: dict[str, tuple[str, ...]] = {
     "tts": ("edge-tts", "piper"),
     "ocr": ("tesseract", "docling"),
     "nobg": ("nobg",),
-    "detect": ("uncanny",),
+    "detect": ("uncanny", "lynote-ai", "houtini-ai"),
     "image": ("confyui",),
 }
 
@@ -33,6 +33,8 @@ TOOL_ENV_KEYS: dict[str, str] = {
     "docling": "K_AIS_DOCLING_BIN",
     "nobg": "K_AIS_NOBG_BIN",
     "uncanny": "K_AIS_UNCANNY_BIN",
+    "lynote-ai": "K_AIS_LYNOTE_AI_BIN",
+    "houtini-ai": "K_AIS_HOUTINI_AI_BIN",
     "confyui": "K_AIS_CONFYUI_BIN",
 }
 

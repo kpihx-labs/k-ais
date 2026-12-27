@@ -30,6 +30,8 @@ FAKE_BINS = {
     "docling": "/fake/bin/docling",
     "nobg": "/fake/bin/nobg",
     "uncanny": "/fake/bin/uncanny",
+    "lynote-ai": "/fake/bin/lynote-ai",
+    "houtini-ai": "/fake/bin/houtini-ai",
     "confyui": "/fake/bin/confyui",
 }
 VERSIONS = {
@@ -38,6 +40,8 @@ VERSIONS = {
     "edge-tts": "edge-tts 7.3.1",
     "tesseract": "tesseract 5.5.0",
     "uncanny": "uncanny 0.1.3",
+    "lynote-ai": "lynote-ai 0.2.0",
+    "houtini-ai": "houtini-ai 2.0.1",
 }
 
 
@@ -121,6 +125,26 @@ def test_scan_capabilities_uses_path_and_env_override(monkeypatch: pytest.Monkey
     assert any(args == [str(override), "--version"] for args in probes)
 
 
+def test_scan_capabilities_detector_env_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    lynote = tmp_path / "lynote-ai"
+    lynote.write_text("#!/bin/sh\necho lynote-ai 0.2.0\n")
+    lynote.chmod(0o755)
+    houtini = tmp_path / "houtini-ai"
+    houtini.write_text("#!/bin/sh\necho houtini-ai 2.0.1\n")
+    houtini.chmod(0o755)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "K_AIS_LYNOTE_AI_BIN": str(lynote),
+        "K_AIS_HOUTINI_AI_BIN": str(houtini),
+    }
+    install_fake_discovery(monkeypatch, set())
+    caps = scan_capabilities(env)
+    assert caps["auto"]["detect"] == "lynote-ai"
+    assert caps["tools"]["detect"]["lynote-ai"]["version"] == "0.2.0"
+    assert caps["tools"]["detect"]["houtini-ai"]["version"] == "2.0.1"
+    assert caps["tools"]["detect"]["uncanny"]["available"] is False
+
+
 def test_scan_capabilities_detects_invalid_override_as_unavailable(tmp_path: Path):
     env = {"PATH": "", "K_AIS_HEX_BIN": str(tmp_path / "missing")}
     caps = scan_capabilities(env)
@@ -129,7 +153,10 @@ def test_scan_capabilities_detects_invalid_override_as_unavailable(tmp_path: Pat
 
 
 def test_auto_selection_preferences_and_live_refresh(monkeypatch: pytest.MonkeyPatch):
-    available = {"whisper", "piper", "docling", "nobg", "uncanny", "confyui"}
+    available = {
+        "whisper", "piper", "docling", "nobg",
+        "lynote-ai", "houtini-ai", "confyui",
+    }
     install_fake_discovery(monkeypatch, available)
     registry = CapabilityRegistry()
 
@@ -137,21 +164,39 @@ def test_auto_selection_preferences_and_live_refresh(monkeypatch: pytest.MonkeyP
     assert registry.resolve("tts") == "piper"
     assert registry.resolve("ocr") == "docling"
     assert registry.resolve("nobg") == "nobg"
-    assert registry.resolve("detect") == "uncanny"
+    assert registry.resolve("detect") == "lynote-ai"
     assert registry.resolve("image") == "confyui"
 
     # Live refresh after backends appear on PATH.
-    available.update({"hex", "edge-tts", "tesseract"})
+    available.update({"hex", "edge-tts", "tesseract", "uncanny"})
     refreshed = registry.refresh()
     assert refreshed["auto"]["stt"] == "hex"
     assert refreshed["auto"]["tts"] == "edge-tts"
     assert refreshed["auto"]["ocr"] == "tesseract"
+    assert refreshed["auto"]["detect"] == "uncanny"
     assert registry.resolve("stt", "auto") == "hex"
     assert registry.resolve("stt", "whisper") == "whisper"
+    assert registry.resolve("detect", "houtini-ai") == "houtini-ai"
 
     # Snapshot is a copy; mutating it cannot alter internal state.
     refreshed["auto"]["stt"] = "whisper"
     assert registry.snapshot()["auto"]["stt"] == "hex"
+
+
+def test_detect_auto_fallback_order(monkeypatch: pytest.MonkeyPatch):
+    available = {"lynote-ai", "houtini-ai"}
+    install_fake_discovery(monkeypatch, available)
+    registry = CapabilityRegistry()
+    assert registry.resolve("detect") == "lynote-ai"
+
+    available.remove("lynote-ai")
+    assert registry.refresh()["auto"]["detect"] == "houtini-ai"
+    assert registry.resolve("detect") == "houtini-ai"
+
+    available.clear()
+    assert registry.refresh()["auto"]["detect"] is None
+    with pytest.raises(BackendUnavailableError):
+        registry.resolve("detect")
 
 
 def test_resolve_backend_errors(monkeypatch: pytest.MonkeyPatch):
@@ -284,15 +329,28 @@ def test_nobg_runs_in_temp_dir_and_returns_png(monkeypatch: pytest.MonkeyPatch):
     assert not out.parent.exists()  # cleaned up after response
 
 
-def test_detect_returns_parsed_json_result(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    ("backend", "expected_cmd"),
+    [
+        ("uncanny", ["/fake/bin/uncanny", "scan", "--text", "some text", "--format", "json"]),
+        ("lynote-ai", ["/fake/bin/lynote-ai", "scan", "--text", "some text", "--json"]),
+        ("houtini-ai", ["/fake/bin/houtini-ai", "scan", "--text", "some text", "--json"]),
+    ],
+)
+def test_detect_returns_parsed_json_result(
+    monkeypatch: pytest.MonkeyPatch, backend: str, expected_cmd: list[str]
+):
     payload = b'{"score": 0.91, "label": "ai"}'
-    client, rec = make_client(monkeypatch, {"uncanny"}, ProcessRecorder(stdout=payload))
-    response = client.post("/detect", json={"text": "some text"})
-    assert response.json() == {"backend": "uncanny", "result": {"score": 0.91, "label": "ai"}}
-    cmd = rec.calls[-1][0]
-    assert cmd == ["/fake/bin/uncanny", "scan", "--text", "some text", "--format", "json"]
+    client, rec = make_client(monkeypatch, {backend}, ProcessRecorder(stdout=payload))
+    response = client.post("/detect", json={"text": "some text", "backend": backend})
+    assert response.json() == {"backend": backend, "result": {"score": 0.91, "label": "ai"}}
+    assert rec.calls[-1][0] == expected_cmd
 
-    client, _ = make_client(monkeypatch, {"uncanny"}, ProcessRecorder(stdout=b"plain verdict"))
+    # Auto resolves the only available backend; explicit unsupported backend is rejected.
+    assert client.post("/detect", json={"text": "some text"}).json()["backend"] == backend
+    assert client.post("/detect", json={"text": "some text", "backend": "whisper"}).status_code == 422
+
+    client, _ = make_client(monkeypatch, {backend}, ProcessRecorder(stdout=b"plain verdict"))
     assert client.post("/detect", json={"text": "some text"}).json()["result"] == {
         "raw": "plain verdict"
     }

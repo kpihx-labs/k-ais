@@ -12,7 +12,7 @@ No models are bundled or downloaded by this service. Backends are discovered dyn
 | `tts` | `edge-tts`, `piper` | `edge-tts` if present, else `piper` |
 | `ocr` | `tesseract`, `docling` | `tesseract` if present, else `docling` |
 | `nobg` | `nobg` | `nobg` |
-| `detect` | `uncanny` | `uncanny` |
+| `detect` | `uncanny`, `lynote-ai`, `houtini-ai` | `uncanny` if present, else `lynote-ai`, else `houtini-ai` |
 | `image` | `confyui` | `confyui` |
 
 `confyui` handles ComfyUI auto-start and its 30-minute idle watchdog itself. To prevent concurrent calls from spawning competing daemons or fighting over VRAM, `/image/generate` and `/image/edit` share a single `asyncio.Semaphore(1)`.
@@ -44,7 +44,7 @@ Install the backends you want separately and make sure their executables are on 
 | Variable | Effect |
 |---|---|
 | `K_AIS_EXTRA_PATH` | Additional `PATH` entries prepended during discovery |
-| `K_AIS_<TOOL>_BIN` | Explicit binary path for a tool, e.g. `K_AIS_HEX_BIN`, `K_AIS_EDGE_TTS_BIN`, `K_AIS_PIPER_BIN`, `K_AIS_TESSERACT_BIN`, `K_AIS_NOBG_BIN`, `K_AIS_UNCANNY_BIN`, `K_AIS_CONFYUI_BIN` |
+| `K_AIS_<TOOL>_BIN` | Explicit binary path for a tool, e.g. `K_AIS_HEX_BIN`, `K_AIS_EDGE_TTS_BIN`, `K_AIS_PIPER_BIN`, `K_AIS_TESSERACT_BIN`, `K_AIS_NOBG_BIN`, `K_AIS_UNCANNY_BIN`, `K_AIS_LYNOTE_AI_BIN`, `K_AIS_HOUTINI_AI_BIN`, `K_AIS_CONFYUI_BIN` |
 | `K_AIS_EDGE_VOICE` | Default `edge-tts` voice (`en-US-EmmaMultilingualNeural`) |
 | `K_AIS_PIPER_MODEL` | Default `piper` `.onnx` model path; a `voice` value passed to `/tts` overrides it |
 | `K_AIS_WHISPER_MODEL` | Optional `--model` value for `whisper` |
@@ -110,10 +110,15 @@ curl -X POST http://127.0.0.1:11440/ocr \
 curl -X POST http://127.0.0.1:11440/nobg \
   -F 'file=@portrait.jpg' -o portrait.png
 
-# AI-text detection
+# AI-text detection (auto picks uncanny, lynote-ai or houtini-ai)
 curl -X POST http://127.0.0.1:11440/detect \
   -H 'Content-Type: application/json' \
   -d '{"text":"A sentence to analyze."}'
+
+# Explicit detector backend
+curl -X POST http://127.0.0.1:11440/detect \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"A sentence to analyze.","backend":"lynote-ai"}'
 
 # Image generation (JSON) and editing (multipart)
 curl -X POST http://127.0.0.1:11440/image/generate \
@@ -165,7 +170,7 @@ For access from a device outside the tailnet, use `tailscale funnel --bg 11440` 
 
 Use when GPU/VRAM, microphone access, and heavy local models are available.
 
-1. Install `uv`, the project (`uv tool install .`), and the backends you need: `hex`/`whisper`, `edge-tts`/`piper`, `tesseract`/`docling`, `nobg`, `uncanny`, `confyui`.
+1. Install `uv`, the project (`uv tool install .`), and the backends you need: `hex`/`whisper`, `edge-tts`/`piper`, `tesseract`/`docling`, `nobg`, `uncanny`/`lynote-ai`/`houtini-ai`, `confyui`.
 2. Install and start the systemd user unit as above.
 3. Verify `k-ais capabilities` shows the expected `auto` picks.
 4. Enable `tailscale serve --bg --https=11440 http://127.0.0.1:11440`.
@@ -177,7 +182,7 @@ Use as a always-on, low-resource endpoint without GPU or ComfyUI.
 
 1. `sudo apt update && sudo apt install -y python3 python3-venv curl tesseract-ocr` (add `tesseract-ocr-<lang>` packages as needed).
 2. Install `uv`, then `uv tool install /path/to/k-ais` (or clone the repo and run `uv sync`).
-3. Optionally add `piper` for offline TTS and `whisper` (small model) for STT; skip `hex`, `nobg`, `uncanny` and `confyui` if their dependencies are too heavy.
+3. Optionally add `piper` for offline TTS and `whisper` (small model) for STT; skip `hex`, `nobg`, `uncanny`, `lynote-ai`, `houtini-ai` and `confyui` if their dependencies are too heavy.
 4. Install the systemd unit and enable `tailscale serve --bg --https=11440 http://127.0.0.1:11440`.
 5. Check `GET /capabilities` — categories with no installed backend simply report `auto: null` and return HTTP 503 when called.
 

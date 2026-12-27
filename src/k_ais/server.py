@@ -55,7 +55,7 @@ class TTSRequest(BaseModel):
 
 class DetectRequest(BaseModel):
     text: str
-    backend: Literal["auto", "uncanny"] = "auto"
+    backend: Literal["auto", "uncanny", "lynote-ai", "houtini-ai"] = "auto"
 
 
 @dataclass
@@ -340,9 +340,12 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="text is required")
         selected = state.capabilities.resolve("detect", payload.backend)
         path = state.capabilities.path(selected)
-        stdout, _ = await run_process(
-            [path, "scan", "--text", payload.text, "--format", "json"]
-        )
+        if selected == "uncanny":
+            cmd = [path, "scan", "--text", payload.text, "--format", "json"]
+        else:
+            # lynote-ai and houtini-ai both expose `scan --text <text> --json`.
+            cmd = [path, "scan", "--text", payload.text, "--json"]
+        stdout, _ = await run_process(cmd)
         raw = stdout.decode("utf-8", errors="replace").strip()
         try:
             result = json.loads(raw)
