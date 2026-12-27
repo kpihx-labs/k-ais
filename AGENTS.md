@@ -25,7 +25,8 @@ tests/
 ├── test_pdf_video.py  # PDF, video job, archive and TTL tests
 ├── test_nobg_backends.py  # multi-backend discovery and POST /nobg tests
 ├── test_auto_and_cancellation.py  # auto-first defaults, process-group and job cancellation tests
-└── test_chunked_upload_and_hex.py  # 1 MiB disk streaming, 413 caps and hex/auto ASR engine tests
+├── test_chunked_upload_and_hex.py  # 1 MiB disk streaming, 413 caps and hex/auto ASR engine tests
+└── test_keyframe_serving.py   # per-keyframe PNG serving, traversal guards and structured metadata
 ```
 
 ## Rules

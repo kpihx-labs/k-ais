@@ -57,6 +57,8 @@ _STT_LANG_RE = re.compile(r"^(?:auto|[a-z]{2,3}(?:-[A-Za-z]{2,8})?)$")
 _RATE_RE = re.compile(r"^[+-]\d{1,3}%$")
 _PITCH_RE = re.compile(r"^[+-]\d{1,3}Hz$")
 _HEX_COLOR_RE = re.compile(r"^#?(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_KEYFRAME_RE = re.compile(r"^keyframe_[0-9]+\.png$")
+_SAFE_FRAME_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*\.png$")
 
 GENERATE_FLAGS: dict[str, tuple[str, type]] = {
     "negative": ("--negative", str),
@@ -552,6 +554,55 @@ def _collect_files(out_dir: Path) -> list[tuple[Path, str]]:
     return [(p, p.relative_to(out_dir).as_posix()) for p in sorted(out_dir.rglob("*")) if p.is_file()]
 
 
+def _is_safe_keyframe_name(filename: str) -> bool:
+    """Accept only single-component PNG names safe to expose under keyframes/."""
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or "\x00" in filename
+        or Path(filename).name != filename
+    ):
+        return False
+    return bool(_KEYFRAME_RE.fullmatch(filename) or _SAFE_FRAME_RE.fullmatch(filename))
+
+
+def _validate_keyframe_filename(filename: str) -> str:
+    if not _is_safe_keyframe_name(filename):
+        raise HTTPException(status_code=400, detail="Invalid keyframe filename")
+    return filename
+
+
+def _publish_keyframes(
+    state: AppState,
+    job_id: str,
+    frames: Sequence[Path],
+    per_frame_ocr: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    """Mirror keyframe PNGs into the job's served directory and build metadata."""
+    frames_dir = state.jobs.workdir(job_id) / "keyframes"
+    metadata: list[dict[str, Any]] = []
+    for index, path in enumerate(frames, start=1):
+        name = path.name
+        if not _is_safe_keyframe_name(name) or not path.is_file():
+            continue
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        served = frames_dir / name
+        if path.resolve() != served.resolve():
+            shutil.copyfile(path, served)
+        metadata.append(
+            {
+                "index": index,
+                "filename": name,
+                "url": f"/jobs/{job_id}/keyframes/{name}",
+                "ocr_text": per_frame_ocr.get(name, ""),
+                "size_bytes": path.stat().st_size,
+            }
+        )
+    return metadata
+
+
 def _finish_job_cancelled(state: AppState, job_id: str) -> None:
     state.jobs.update(
         job_id,
@@ -649,6 +700,8 @@ async def _run_video_job(
             )
 
         state.jobs.update(job_id, progress="packaging")
+        per_frame_ocr = {image.name: text for image, text in zip(artifacts, ocr_texts)}
+        keyframes = _publish_keyframes(state, job_id, artifacts, per_frame_ocr)
         state.jobs.make_archive(state.jobs.archive_path(job_id), _collect_files(out_dir))
         state.jobs.update(
             job_id,
@@ -660,6 +713,7 @@ async def _run_video_job(
                 "markdown": markdown,
                 "transcript": transcript,
                 "keyframe_count": len(artifacts),
+                "keyframes": keyframes,
                 "ocr_text": "\n\n".join(text for text in ocr_texts if text) or None,
                 "error": None,
                 "archive_url": f"/jobs/{job_id}/archive",
@@ -815,6 +869,8 @@ async def _run_hex_video_job(
                 (out_dir / "keyframe-ocr.txt").write_text(sections, encoding="utf-8")
 
         state.jobs.update(job_id, progress="packaging")
+        per_frame_ocr = {image.name: text for image, text in zip(artifacts, ocr_texts)}
+        keyframes = _publish_keyframes(state, job_id, artifacts, per_frame_ocr)
         (out_dir / "transcript.txt").write_text(transcript, encoding="utf-8")
         markdown = _build_hex_digest(transcript, artifacts, ocr_texts)
         (out_dir / "digest.md").write_text(markdown, encoding="utf-8")
@@ -829,6 +885,7 @@ async def _run_hex_video_job(
                 "markdown": markdown,
                 "transcript": transcript,
                 "keyframe_count": len(artifacts),
+                "keyframes": keyframes,
                 "ocr_text": "\n\n".join(text for text in ocr_texts if text) or None,
                 "error": None,
                 "archive_url": f"/jobs/{job_id}/archive",
@@ -1399,7 +1456,7 @@ def create_app() -> FastAPI:
             ref = record.get("started_at") or record["created_at"]
             elapsed = round(max(0.0, time.time() - float(ref)), 3)
         result = record.get("result", {})
-        return {
+        response: dict[str, Any] = {
             "job_id": job_id,
             "kind": record.get("kind"),
             "status": record["status"],
@@ -1415,6 +1472,9 @@ def create_app() -> FastAPI:
                 "archive_url": result.get("archive_url"),
             },
         }
+        if "keyframes" in result:
+            response["result"]["keyframes"] = result["keyframes"]
+        return response
 
     @app.get("/jobs/{job_id}/archive")
     async def job_archive(job_id: str) -> FileResponse:
@@ -1424,6 +1484,21 @@ def create_app() -> FastAPI:
         if not archive.is_file():
             raise HTTPException(status_code=404, detail="Archive not available")
         return FileResponse(archive, media_type="application/zip", filename=f"{job_id}.zip")
+
+    @app.get("/jobs/{job_id}/keyframes/{filename:path}")
+    async def job_keyframe(job_id: str, filename: str) -> FileResponse:
+        _validate_keyframe_filename(filename)
+        if state.jobs.get(job_id) is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        frames_dir = (state.jobs.workdir(job_id) / "keyframes").resolve()
+        path = (frames_dir / filename).resolve()
+        try:
+            path.relative_to(frames_dir)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid keyframe filename") from None
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Keyframe not found")
+        return FileResponse(path, media_type="image/png", filename=filename)
 
     return app
 
