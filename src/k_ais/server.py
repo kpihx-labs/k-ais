@@ -1286,7 +1286,6 @@ def create_app() -> FastAPI:
 
     @app.post("/video/digest", status_code=202)
     async def video_digest(
-        request: Request,
         file: UploadFile = File(...),
         sampling_mode: Literal["scene", "fixed"] = Form("scene"),
         ocr_keyframes: bool = Form(True),
@@ -1331,7 +1330,6 @@ def create_app() -> FastAPI:
                 sampling_mode=sampling_mode,
                 ocr_keyframes=ocr_keyframes,
                 ocr_lang=ocr_lang,
-                request=request,
             )
         else:
             worker = _run_video_job(
@@ -1344,7 +1342,6 @@ def create_app() -> FastAPI:
                 ocr_keyframes=ocr_keyframes,
                 asr_model=chosen_asr,
                 ocr_lang=ocr_lang,
-                request=request,
             )
         _schedule(state, worker, job_id=job_id)
         return JSONResponse(

@@ -377,6 +377,30 @@ def test_video_digest_auto_and_explicit_engine_selection(
         ).status_code == 503
 
 
+def test_video_digest_job_survives_post_disconnect(
+    hex_client, monkeypatch: pytest.MonkeyPatch
+):
+    """202 jobs outlive the POST request; they must not watch its disconnect."""
+    client, runner = hex_client
+    seen: list[object] = []
+
+    async def spy(cmd, *, input_bytes=None, timeout=300.0, request=None):
+        seen.append(request)
+        return await runner.run_process(
+            cmd, input_bytes=input_bytes, timeout=timeout, request=request
+        )
+
+    monkeypatch.setattr(server, "run_process", spy)
+    response = client.post(
+        "/video/digest",
+        files={"file": ("clip.mp4", b"video", "video/mp4")},
+        data={"asr_engine": "hex", "ocr_keyframes": "false"},
+    )
+    done = _wait_for_job(client, response.json()["job_id"])
+    assert done["status"] == "completed"
+    assert seen and all(req is None for req in seen)
+
+
 def test_hex_video_job_cancellation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     _install_bins(monkeypatch)
     monkeypatch.setenv("K_AIS_JOB_DIR", str(tmp_path / "jobs"))
