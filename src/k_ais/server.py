@@ -711,6 +711,17 @@ async def _extract_hex_keyframes(
         pattern,
     ]
     await run_process(cmd, timeout=_DEFAULT_TIMEOUT, request=request)
+    frames = sorted(frames_dir.glob("keyframe_*.png"))
+    if frames:
+        return frames
+    # Very short clip (<10s): extract at least the first representative frame.
+    fallback_cmd = [
+        ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(source),
+        "-frames:v", "1",
+        str(frames_dir / "keyframe_0001.png"),
+    ]
+    await run_process(fallback_cmd, timeout=_DEFAULT_TIMEOUT, request=request)
     return sorted(frames_dir.glob("keyframe_*.png"))
 
 
