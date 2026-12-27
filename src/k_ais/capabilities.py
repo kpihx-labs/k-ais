@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any, Mapping
 
 # Preference order defines what "auto" picks in each category.
@@ -53,6 +54,11 @@ SYSTEM_TOOLS: dict[str, str] = {
 
 _VERSION_RE = re.compile(r"\b\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\b")
 _PROBE_TIMEOUT = 3.0
+# Docling's CLI imports the full model stack before printing --version.
+_SLOW_PROBE_TOOLS = {"docling"}
+_SLOW_PROBE_TIMEOUT = 20.0
+_VERSION_CACHE: dict[tuple[str, int], str | None] = {}
+_PROBE_TOKEN_COUNTER = 0
 
 
 class BackendError(Exception):
@@ -73,22 +79,41 @@ class BackendExecutionError(BackendError):
 
 def _probe_version(path: str) -> str | None:
     """Return a sanitized version token, or None if the CLI does not expose one."""
+    global _PROBE_TOKEN_COUNTER
+    # Cache per (path, probe function) so slow CLIs are not re-probed twice per
+    # refresh, while tests with monkeypatched probes stay isolated.
+    probe = subprocess.run
+    token = getattr(probe, "_k_ais_probe_token", None)
+    if token is None:
+        _PROBE_TOKEN_COUNTER += 1
+        token = _PROBE_TOKEN_COUNTER
+        try:
+            setattr(probe, "_k_ais_probe_token", token)
+        except (AttributeError, TypeError):
+            token = id(probe)
+    cache_key = (path, token)
+    if cache_key in _VERSION_CACHE:
+        return _VERSION_CACHE[cache_key]
+    timeout = _SLOW_PROBE_TIMEOUT if Path(path).name in _SLOW_PROBE_TOOLS else _PROBE_TIMEOUT
+    version: str | None = None
     for flag in ("--version", "-v", "-V", "--help"):
         try:
             result = subprocess.run(
                 [path, flag],
                 capture_output=True,
                 text=True,
-                timeout=_PROBE_TIMEOUT,
+                timeout=timeout,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return None
+            break
         output = f"{result.stdout}\n{result.stderr}"
         match = _VERSION_RE.search(output)
         if match:
-            return match.group(0)[:64]
-    return None
+            version = match.group(0)[:64]
+            break
+    _VERSION_CACHE[cache_key] = version
+    return version
 
 
 def _resolve_path(
