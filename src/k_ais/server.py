@@ -42,6 +42,9 @@ from k_ais.pdf_video import (
 DEFAULT_EDGE_VOICE = "en-US-EmmaMultilingualNeural"
 _DEFAULT_TIMEOUT = 300.0
 _DOCLING_TIMEOUT = 1800.0
+_UPLOAD_CHUNK = 1024 * 1024  # 1 MiB streaming chunks
+_DEFAULT_MAX_UPLOAD_MB = 100
+_DEFAULT_MAX_VIDEO_MB = 500
 _OCR_LANG = "eng+fra"
 _ASR_MODELS = ASR_MODEL_IDS
 _SENSITIVE_RE = re.compile(
@@ -387,17 +390,83 @@ async def _parse_image_request(
     raise HTTPException(status_code=415, detail="Expected application/json or multipart/form-data")
 
 
-async def _save_upload(upload: UploadFile, directory: Path, fallback_suffix: str = ".bin") -> Path:
+def _max_upload_mb(env_key: str = "K_AIS_MAX_UPLOAD_MB", default: int = _DEFAULT_MAX_UPLOAD_MB) -> int:
+    """Read a positive upload size limit in MiB from the environment (live)."""
+    raw = os.environ.get(env_key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(float(raw.strip()))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+async def _stream_upload_to_file(
+    upload: UploadFile,
+    directory: Path,
+    fallback_suffix: str = ".bin",
+    *,
+    max_mb: int | None = None,
+    name: str | None = None,
+) -> Path:
+    """Stream an UploadFile to disk in 1 MiB chunks, enforcing a hard size cap.
+
+    A rejected (or cancelled) upload removes its partial file immediately so
+    disk usage stays bounded even for hostile or aborted requests.
+    """
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"input{_safe_suffix(upload.filename, fallback_suffix)}"
-    path.write_bytes(await upload.read())
+    path = directory / (Path(name).name if name else f"input{_safe_suffix(upload.filename, fallback_suffix)}")
+    limit = _max_upload_mb() if max_mb is None else max_mb
+    max_bytes = limit * _UPLOAD_CHUNK
+    total = 0
+    try:
+        with path.open("wb") as handle:
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Upload too large (max {limit} MB)",
+                    )
+                handle.write(chunk)
+    except BaseException:
+        with suppress(OSError):
+            path.unlink()
+        raise
     return path
 
 
+async def _save_upload(
+    upload: UploadFile,
+    directory: Path,
+    fallback_suffix: str = ".bin",
+    *,
+    max_mb: int | None = None,
+    name: str | None = None,
+) -> Path:
+    return await _stream_upload_to_file(
+        upload,
+        directory,
+        fallback_suffix,
+        max_mb=_max_upload_mb() if max_mb is None else max_mb,
+        name=name,
+    )
+
+
 @asynccontextmanager
-async def _temp_upload(upload: UploadFile, fallback_suffix: str = ".bin") -> AsyncIterator[Path]:
+async def _temp_upload(
+    upload: UploadFile,
+    fallback_suffix: str = ".bin",
+    *,
+    max_mb: int | None = None,
+    name: str | None = None,
+) -> AsyncIterator[Path]:
     with tempfile.TemporaryDirectory(prefix="k-ais-") as directory:
-        yield await _save_upload(upload, Path(directory), fallback_suffix)
+        yield await _save_upload(upload, Path(directory), fallback_suffix, max_mb=max_mb, name=name)
 
 
 def _page_flags(first: int | None, last: int | None) -> list[str]:
@@ -483,6 +552,27 @@ def _collect_files(out_dir: Path) -> list[tuple[Path, str]]:
     return [(p, p.relative_to(out_dir).as_posix()) for p in sorted(out_dir.rglob("*")) if p.is_file()]
 
 
+def _finish_job_cancelled(state: AppState, job_id: str) -> None:
+    state.jobs.update(
+        job_id,
+        status="cancelled",
+        progress="cancelled",
+        finished_at=time.time(),
+        result={"error": None},
+    )
+    _cleanup_job_work(state, job_id)
+
+
+def _finish_job_failed(state: AppState, job_id: str, exc: Exception) -> None:
+    state.jobs.update(
+        job_id,
+        status="failed",
+        progress="failed",
+        finished_at=time.time(),
+        result={"error": _safe_detail(str(exc).encode())},
+    )
+
+
 async def _run_video_job(
     state: AppState,
     job_id: str,
@@ -494,6 +584,7 @@ async def _run_video_job(
     ocr_keyframes: bool,
     asr_model: str,
     ocr_lang: str,
+    request: Request | None = None,
 ) -> None:
     """Background worker: Docling VideoPipeline -> optional tesseract -> archive."""
     out_dir = source.parent / "out"
@@ -518,7 +609,7 @@ async def _run_video_job(
             str(out_dir),
         ]
         async with state.docling_lock:
-            await run_process(cmd, timeout=_DOCLING_TIMEOUT)
+            await run_process(cmd, timeout=_DOCLING_TIMEOUT, request=request)
 
         markdown, _, artifacts = find_docling_outputs(out_dir, source.stem)
         vtt_path = out_dir / f"{source.stem}.vtt"
@@ -533,7 +624,9 @@ async def _run_video_job(
             state.jobs.update(job_id, progress="ocr")
             for image in artifacts:
                 stdout, _ = await run_process(
-                    [tesseract_bin, str(image), "stdout", "-l", ocr_lang], timeout=120.0
+                    [tesseract_bin, str(image), "stdout", "-l", ocr_lang],
+                    timeout=120.0,
+                    request=request,
                 )
                 ocr_texts.append(stdout.decode("utf-8", errors="replace").strip())
             sections = [
@@ -563,6 +656,7 @@ async def _run_video_job(
             progress="completed",
             finished_at=time.time(),
             result={
+                "asr_engine": "docling_whisper",
                 "markdown": markdown,
                 "transcript": transcript,
                 "keyframe_count": len(artifacts),
@@ -572,23 +666,168 @@ async def _run_video_job(
             },
         )
     except asyncio.CancelledError:
-        state.jobs.update(
-            job_id,
-            status="cancelled",
-            progress="cancelled",
-            finished_at=time.time(),
-            result={"error": None},
-        )
-        _cleanup_job_work(state, job_id)
+        _finish_job_cancelled(state, job_id)
         raise
     except Exception as exc:
+        _finish_job_failed(state, job_id, exc)
+
+
+_HEX_MAX_KEYFRAMES = 24
+
+
+async def _extract_hex_keyframes(
+    ffmpeg_bin: str,
+    source: Path,
+    frames_dir: Path,
+    sampling_mode: str,
+    *,
+    request: Request | None = None,
+) -> list[Path]:
+    """Sample up to _HEX_MAX_KEYFRAMES PNGs via ffmpeg scene or fixed interval."""
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    pattern = str(frames_dir / "keyframe_%04d.png")
+    if sampling_mode == "scene":
+        cmd = [
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(source),
+            "-vf", r"select=gt(scene\,0.3)",
+            "-fps_mode", "vfr",
+            "-frames:v", str(_HEX_MAX_KEYFRAMES),
+            pattern,
+        ]
+        await run_process(cmd, timeout=_DEFAULT_TIMEOUT, request=request)
+        frames = sorted(frames_dir.glob("keyframe_*.png"))
+        if frames:
+            return frames
+        # Mostly static video: fall back to fixed interval for predictable coverage.
+        for stale in frames_dir.glob("keyframe_*.png"):
+            with suppress(OSError):
+                stale.unlink()
+    cmd = [
+        ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(source),
+        "-vf", "fps=1/10",
+        "-frames:v", str(_HEX_MAX_KEYFRAMES),
+        pattern,
+    ]
+    await run_process(cmd, timeout=_DEFAULT_TIMEOUT, request=request)
+    return sorted(frames_dir.glob("keyframe_*.png"))
+
+
+def _build_hex_digest(transcript: str, artifacts: list[Path], ocr_texts: list[str]) -> str:
+    lines = [
+        "# Video Digest",
+        "",
+        "## Transcript",
+        "",
+        transcript or "_No speech detected._",
+        "",
+    ]
+    if artifacts:
+        lines.extend(["## Keyframes", ""])
+        for image, text in zip(artifacts, ocr_texts):
+            lines.extend(
+                [f"### {image.name}", "", f"![{image.name}](keyframes/{image.name})", ""]
+            )
+            if text:
+                lines.extend([text, ""])
+        sections = [
+            f"### {image.name}\n{text}"
+            for image, text in zip(artifacts, ocr_texts)
+            if text
+        ]
+        if sections:
+            lines.extend(["## Keyframe OCR", "", *sections, ""])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+async def _run_hex_video_job(
+    state: AppState,
+    job_id: str,
+    source: Path,
+    *,
+    hex_bin: str,
+    ffmpeg_bin: str,
+    tesseract_bin: str | None,
+    sampling_mode: str,
+    ocr_keyframes: bool,
+    ocr_lang: str,
+    request: Request | None = None,
+) -> None:
+    """Fast background worker: ffmpeg WAV -> hex ASR -> ffmpeg keyframes -> OCR -> archive."""
+    out_dir = source.parent / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state.jobs.update(job_id, status="running", progress="extract_audio", started_at=time.time())
+    try:
+        wav_path = out_dir / "audio.wav"
+        await run_process(
+            [
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
+                "-c:a", "pcm_s16le", str(wav_path),
+            ],
+            timeout=_DEFAULT_TIMEOUT,
+            request=request,
+        )
+
+        state.jobs.update(job_id, progress="transcribe")
+        transcribe_cmd = [hex_bin, "transcribe", str(wav_path)]
+        chosen_model = os.environ.get("K_AIS_HEX_MODEL")
+        if chosen_model and _MODEL_TOKEN_RE.fullmatch(chosen_model.strip()):
+            transcribe_cmd.extend(["--model", chosen_model.strip()])
+        stdout, _ = await run_process(transcribe_cmd, timeout=_DEFAULT_TIMEOUT, request=request)
+        transcript = stdout.decode("utf-8", errors="replace").strip()
+        with suppress(OSError):
+            wav_path.unlink()  # keep the archive lean
+
+        state.jobs.update(job_id, progress="keyframes")
+        artifacts = await _extract_hex_keyframes(
+            ffmpeg_bin, source, out_dir / "keyframes", sampling_mode, request=request
+        )
+
+        ocr_texts = [""] * len(artifacts)
+        if ocr_keyframes and artifacts and tesseract_bin:
+            state.jobs.update(job_id, progress="ocr")
+            for index, image in enumerate(artifacts):
+                stdout, _ = await run_process(
+                    [tesseract_bin, str(image), "stdout", "-l", ocr_lang],
+                    timeout=120.0,
+                    request=request,
+                )
+                ocr_texts[index] = stdout.decode("utf-8", errors="replace").strip()
+            sections = "\n\n".join(
+                f"### {image.name}\n{text}"
+                for image, text in zip(artifacts, ocr_texts)
+                if text
+            )
+            if sections:
+                (out_dir / "keyframe-ocr.txt").write_text(sections, encoding="utf-8")
+
+        state.jobs.update(job_id, progress="packaging")
+        (out_dir / "transcript.txt").write_text(transcript, encoding="utf-8")
+        markdown = _build_hex_digest(transcript, artifacts, ocr_texts)
+        (out_dir / "digest.md").write_text(markdown, encoding="utf-8")
+        state.jobs.make_archive(state.jobs.archive_path(job_id), _collect_files(out_dir))
         state.jobs.update(
             job_id,
-            status="failed",
-            progress="failed",
+            status="completed",
+            progress="completed",
             finished_at=time.time(),
-            result={"error": _safe_detail(str(exc).encode())},
+            result={
+                "asr_engine": "hex",
+                "markdown": markdown,
+                "transcript": transcript,
+                "keyframe_count": len(artifacts),
+                "ocr_text": "\n\n".join(text for text in ocr_texts if text) or None,
+                "error": None,
+                "archive_url": f"/jobs/{job_id}/archive",
+            },
         )
+    except asyncio.CancelledError:
+        _finish_job_cancelled(state, job_id)
+        raise
+    except Exception as exc:
+        _finish_job_failed(state, job_id, exc)
 
 
 def create_app() -> FastAPI:
@@ -886,8 +1125,9 @@ def create_app() -> FastAPI:
         timeout = _image_timeout(fields)
 
         with tempfile.TemporaryDirectory(prefix="k-ais-") as directory:
-            source = Path(directory) / f"source{_safe_suffix(upload.filename, '.png')}"
-            source.write_bytes(await upload.read())
+            source = await _stream_upload_to_file(
+                upload, Path(directory), ".png", name=f"source{_safe_suffix(upload.filename, '.png')}"
+            )
             output = Path(directory) / "output.png"
             cmd = [path, "edit", str(source), prompt, *args, "--out", str(output)]
             async with state.image_lock:
@@ -1046,37 +1286,75 @@ def create_app() -> FastAPI:
 
     @app.post("/video/digest", status_code=202)
     async def video_digest(
+        request: Request,
         file: UploadFile = File(...),
         sampling_mode: Literal["scene", "fixed"] = Form("scene"),
         ocr_keyframes: bool = Form(True),
         asr_model: Literal[_ASR_MODELS] | None = Form(None),
+        asr_engine: Literal["auto", "hex", "docling_whisper"] = Form("auto"),
     ) -> JSONResponse:
-        docling_bin = state.capabilities.require("docling")
+        snapshot = state.capabilities.snapshot()
+        hex_ready = bool(snapshot["capabilities"].get("video_hex_asr"))
+        if asr_engine == "auto":
+            chosen_engine = "hex" if hex_ready else "docling_whisper"
+        else:
+            chosen_engine = asr_engine
+        if chosen_engine == "hex":
+            state.capabilities.require("hex")
+            state.capabilities.require("ffmpeg")
+        else:
+            state.capabilities.require("docling")
         tesseract_bin = state.capabilities.require("tesseract") if ocr_keyframes else None
         ocr_lang = await _ocr_lang(state) if ocr_keyframes else _OCR_LANG
         schema = await _schema(state)
         chosen_asr = asr_model or schema["video"].get("default_asr_model") or "whisper_turbo"
         job = state.jobs.create("video")
         job_id = job["job_id"]
-        source = await _save_upload(file, state.jobs.workdir(job_id), ".mp4")
-        _schedule(
-            state,
-            _run_video_job(
+        try:
+            source = await _stream_upload_to_file(
+                file,
+                state.jobs.workdir(job_id),
+                ".mp4",
+                max_mb=_max_upload_mb("K_AIS_MAX_VIDEO_MB", _DEFAULT_MAX_VIDEO_MB),
+            )
+        except BaseException:
+            state.jobs.delete(job_id)
+            raise
+        if chosen_engine == "hex":
+            worker = _run_hex_video_job(
                 state,
                 job_id,
                 source,
-                docling_bin=docling_bin,
+                hex_bin=state.capabilities.path("hex"),
+                ffmpeg_bin=state.capabilities.require("ffmpeg"),
+                tesseract_bin=tesseract_bin,
+                sampling_mode=sampling_mode,
+                ocr_keyframes=ocr_keyframes,
+                ocr_lang=ocr_lang,
+                request=request,
+            )
+        else:
+            worker = _run_video_job(
+                state,
+                job_id,
+                source,
+                docling_bin=state.capabilities.require("docling"),
                 tesseract_bin=tesseract_bin,
                 sampling_mode=sampling_mode,
                 ocr_keyframes=ocr_keyframes,
                 asr_model=chosen_asr,
                 ocr_lang=ocr_lang,
-            ),
-            job_id=job_id,
-        )
+                request=request,
+            )
+        _schedule(state, worker, job_id=job_id)
         return JSONResponse(
             status_code=202,
-            content={"job_id": job_id, "status": "queued", "poll_url": f"/jobs/{job_id}"},
+            content={
+                "job_id": job_id,
+                "status": "queued",
+                "poll_url": f"/jobs/{job_id}",
+                "asr_engine": chosen_engine,
+            },
         )
 
     @app.post("/jobs/{job_id}/cancel")
@@ -1120,9 +1398,11 @@ def create_app() -> FastAPI:
             "progress": record.get("progress"),
             "elapsed_s": elapsed,
             "result": {
+                "asr_engine": result.get("asr_engine"),
                 "markdown": result.get("markdown"),
                 "transcript": result.get("transcript"),
                 "keyframe_count": result.get("keyframe_count"),
+                "ocr_text": result.get("ocr_text"),
                 "error": result.get("error"),
                 "archive_url": result.get("archive_url"),
             },

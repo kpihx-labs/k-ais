@@ -52,6 +52,7 @@ SYSTEM_TOOLS: dict[str, str] = {
     "whisper": "K_AIS_WHISPER_BIN",
     "whisper-cli": "K_AIS_WHISPER_CLI_BIN",
     "ffmpeg": "K_AIS_FFMPEG_BIN",
+    "hex": "K_AIS_HEX_BIN",
 }
 
 _VERSION_RE = re.compile(r"\b\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\b")
@@ -131,17 +132,25 @@ def _resolve_path(
     return shutil.which(tool, path=search_path)
 
 
-def _feature_flags(binaries: Mapping[str, dict[str, Any]]) -> dict[str, bool]:
+def _feature_flags(
+    binaries: Mapping[str, dict[str, Any]],
+    tools: Mapping[str, Mapping[str, dict[str, Any]]],
+) -> dict[str, bool]:
     """Derive exact pipeline capabilities from the detected system binaries."""
     has = lambda name: bool(binaries[name]["available"])
+    has_hex = bool(tools["stt"]["hex"]["available"])
+    hex_video = has_hex and has("ffmpeg")
+    docling_video = has("docling")
     return {
         "pdf_fast": has("pdftotext") and has("pdfinfo"),
         "pdf_ocr": has("pdftoppm") and has("tesseract"),
-        "pdf_rich": has("docling"),
+        "pdf_rich": docling_video,
         "pdf_audit": has("pdfinfo") and has("pdffonts") and has("pdftotext"),
-        "video_digest": has("docling"),
-        "video_keyframe_ocr": has("docling") and has("tesseract"),
-        "video_asr": has("docling"),
+        "video_digest": docling_video or hex_video,
+        "video_keyframe_ocr": (docling_video or hex_video) and has("tesseract"),
+        "video_asr": docling_video or has_hex,
+        "video_hex_asr": hex_video,
+        "video_docling_asr": docling_video,
     }
 
 
@@ -184,7 +193,7 @@ def scan_capabilities(env: Mapping[str, str] | None = None) -> dict[str, Any]:
         "tools": tools,
         "available": available,
         "binaries": binaries,
-        "capabilities": _feature_flags(binaries),
+        "capabilities": _feature_flags(binaries, tools),
     }
 
 

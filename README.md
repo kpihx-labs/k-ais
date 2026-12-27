@@ -37,9 +37,12 @@ No models are bundled or downloaded by this service. Backends are discovered dyn
 | `POST /pdf/extract` `mode=ocr` | `pdftoppm`, `tesseract` | `pdftoppm -png -r 300` + `tesseract ... stdout -l eng+fra` |
 | `POST /pdf/extract` `mode=rich` | `docling` | `docling --from pdf --to md --to json --image-export-mode referenced` |
 | `POST /pdf/audit` | `pdfinfo`, `pdffonts`, `pdftotext` | metadata, font table, native-text vs scanned heuristic |
-| `POST /video/digest` | `docling` (+ `tesseract` for keyframe OCR) | `docling convert --to md --to vtt --image-export-mode referenced --video-sampling-mode scene\|fixed --asr-model whisper_turbo` |
+| `POST /video/digest` (`asr_engine=auto\|hex`) | `hex` + `ffmpeg` (+ `tesseract` for keyframe OCR) | `ffmpeg` 16 kHz mono WAV -> `hex transcribe` -> `ffmpeg` `select=gt(scene\,0.3)` or `fps=1/10` PNG keyframes -> optional `tesseract` -> `digest.md` + zip |
+| `POST /video/digest` (`asr_engine=docling_whisper`) | `docling` (+ `tesseract` for keyframe OCR) | `docling convert --to md --to vtt --image-export-mode referenced --video-sampling-mode scene\|fixed --asr-model whisper_turbo` |
 
-Docling always runs with `--image-export-mode referenced`: extracted figures and keyframes are PNG files next to the Markdown, never base64 embedded. Rich PDF and video Docling runs share a single `asyncio.Semaphore(1)` so the XPU/CPU-heavy pipeline never overlaps with itself. Video jobs return `HTTP 202 Accepted` immediately and are processed in the background; results, jobs and zip archives live under `/var/tmp/k-ais-jobs` with automatic 3600 s TTL cleanup.
+`asr_engine=auto` (default) chooses the fast local `hex` engine when both `hex` and `ffmpeg` are available (~5-15 s for a 1-minute video), else falls back to the full Docling VideoPipeline + Whisper (timestamped VTT, selectable `asr_model`). Hex keyframe sampling uses scene detection capped at 24 PNGs, with a fixed 1/10 s interval fallback for static videos; results include a Markdown digest with transcript, referenced keyframes and OCR text plus a zip archive. Docling always runs with `--image-export-mode referenced`: extracted figures and keyframes are PNG files next to the Markdown, never base64 embedded. Rich PDF and video Docling runs share a single `asyncio.Semaphore(1)` so the XPU/CPU-heavy pipeline never overlaps with itself. Video jobs return `HTTP 202 Accepted` immediately and are processed in the background; results, jobs and zip archives live under `/var/tmp/k-ais-jobs` with automatic 3600 s TTL cleanup.
+
+All file-upload endpoints stream to disk in 1 MiB chunks with a hard size cap (`K_AIS_MAX_UPLOAD_MB`, default 100 MB; `K_AIS_MAX_VIDEO_MB`, default 500 MB for `/video/digest`). Oversize uploads return HTTP 413 and delete any partial file immediately.
 
 ## Installation
 
@@ -75,11 +78,13 @@ Install the backends you want separately and make sure their executables are on 
 | `K_AIS_PIPER_MODEL` | Default `piper` `.onnx` model path; a `voice` value passed to `/tts` overrides it |
 | `K_AIS_WHISPER_MODEL` | Optional `--model` value for `whisper` |
 | `K_AIS_JOB_DIR` | Job/artefacts directory for PDF rich and video jobs (default `/var/tmp/k-ais-jobs`) |
+| `K_AIS_MAX_UPLOAD_MB` | Maximum upload size in MiB for sync file endpoints (default `100`); HTTP 413 if exceeded |
+| `K_AIS_MAX_VIDEO_MB` | Maximum upload size in MiB for `POST /video/digest` (default `500`); HTTP 413 if exceeded |
 | `K_AIS_JOB_TTL` | Job and artefact retention in seconds (default `3600`) |
 
 `XDG_DATA_HOME` and `XDG_CACHE_HOME` (or their `~/.local/share` and `~/.cache` defaults) are used to discover installed Hex models, ComfyUI checkpoints/workflows and cached Whisper `.pt` weights without hardcoded paths.
 
-`/capabilities` returns tool names, `available`, `path` and a sanitized `version` string — never environment dumps, tokens or secrets. It also reports a live `binaries` map (including `pdftotext`, `pdfinfo`, `pdffonts`, `pdftoppm`, `tesseract`, `docling`, `whisper`, `whisper-cli`, `ffmpeg`) and derived `capabilities` booleans (`pdf_fast`, `pdf_ocr`, `pdf_rich`, `pdf_audit`, `video_digest`, `video_keyframe_ocr`, `video_asr`).
+`/capabilities` returns tool names, `available`, `path` and a sanitized `version` string — never environment dumps, tokens or secrets. It also reports a live `binaries` map (including `pdftotext`, `pdfinfo`, `pdffonts`, `pdftoppm`, `tesseract`, `docling`, `whisper`, `whisper-cli`, `ffmpeg`, `hex`) and derived `capabilities` booleans (`pdf_fast`, `pdf_ocr`, `pdf_rich`, `pdf_audit`, `video_digest`, `video_keyframe_ocr`, `video_asr`, `video_hex_asr`, `video_docling_asr`).
 
 ### Live option schema
 
@@ -93,7 +98,7 @@ Install the backends you want separately and make sure their executables are on 
 | `image` | `confyui generate --help`, ComfyUI `models/checkpoints` and `workflows` dirs | `guidance`, `models`, `default_model`, `workflows`, `sizes`, `steps`, feature `supports` (`--workflow` only when advertised) |
 | `detect` | installed detector binaries | `guidance`, `backends` (`auto` plus installed detectors) with `id`, `label`, `description`, `when_to_use`, `limitations`, `speed_hint` |
 | `pdf` | derived binary capability flags | `guidance`, `extract_modes` (`fast`, `ocr`, `rich`), `mode_metadata`, `audit`, `audit_metadata`, `pages_pattern` |
-| `video` | cached Whisper `*.pt` files in `XDG_DATA_HOME/whisper/models/pytorch` or `XDG_CACHE_HOME/whisper` | `guidance`, `asr_models` (`whisper_turbo`, `whisper_small`, `whisper_tiny`, …), `asr_model_metadata`, `default_asr_model`, `sampling_modes` (`scene`, `fixed`), `sampling_mode_metadata`, `ocr_keyframes` |
+| `video` | live `hex`/`ffmpeg`/`docling` availability and cached Whisper `*.pt` files in `XDG_DATA_HOME/whisper/models/pytorch` or `XDG_CACHE_HOME/whisper` | `guidance`, `asr_engines` (`auto`, `hex`, `docling_whisper`), `asr_engine_metadata`, `default_asr_engine` (`auto`), `asr_models` (`whisper_turbo`, `whisper_small`, `whisper_tiny`, …), `asr_model_metadata`, `default_asr_model`, `sampling_modes` (`scene`, `fixed`), `sampling_mode_metadata`, `ocr_keyframes` |
 | `nobg` | `nobg remove --help`, `bgone --help`, `rembg i --help` | `guidance`, legacy `devices` (`auto` first, then accelerators before CPU), `default_device` (`auto`), `models`, `supports`; plus `backends` (`id`, `label`, `description`, `when_to_use`, `limitations`, `speed_hint`, `available`, `supports`) and `default_backend` |
 
 ## CLI
@@ -135,12 +140,12 @@ curl -s -X POST http://127.0.0.1:11440/capabilities/refresh
 | `POST /image/edit` | multipart `file` (source image) + `prompt`, optional `negative`, `denoise`, `steps`, `cfg`, `seed`, `sampler`, `scheduler`, `model`, `timeout` | `image/png` |
 | `POST /pdf/extract` | multipart `file` (PDF), `mode=fast\|rich\|ocr`, optional `pages` (`2` or `1-4`) | JSON: `metadata`, `text` (fast/ocr) or `markdown`, `tables`, `json_summary`, `image_count`, `job_id`, `archive_url` (rich) |
 | `POST /pdf/audit` | multipart `file` (PDF) | JSON: `page_count`, `metadata`, `font_count`, `fonts`, `classification`, `is_scanned`, `chars_per_page` |
-| `POST /video/digest` | multipart `file` (video), `sampling_mode=scene\|fixed`, `ocr_keyframes=true\|false`, optional `asr_model` (defaults to the live `schema.video.default_asr_model`) | `202 Accepted`: `{"job_id", "status": "queued", "poll_url": "/jobs/<id>"}` |
-| `GET /jobs/{job_id}` | — | JSON: `status` (`queued\|running\|completed\|failed\|cancelled`), `progress`, `elapsed_s`, `result` (`markdown`, `transcript`, `keyframe_count`, `error`, `archive_url`) |
+| `POST /video/digest` | multipart `file` (video), `sampling_mode=scene\|fixed`, `ocr_keyframes=true\|false`, `asr_engine=auto\|hex\|docling_whisper` (default `auto`), optional `asr_model` (defaults to the live `schema.video.default_asr_model`; applies to `docling_whisper` only) | `202 Accepted`: `{"job_id", "status": "queued", "poll_url": "/jobs/<id>", "asr_engine": "hex"\|"docling_whisper"}` |
+| `GET /jobs/{job_id}` | — | JSON: `status` (`queued\|running\|completed\|failed\|cancelled`), `progress`, `elapsed_s`, `result` (`asr_engine`, `markdown`, `transcript`, `keyframe_count`, `ocr_text`, `error`, `archive_url`) |
 | `POST /jobs/{job_id}/cancel` (alias `DELETE /jobs/{job_id}`) | — | `{"job_id", "status": "cancelled"}`; cancels the task, terminates its backend process group and removes partial work files |
 | `GET /jobs/{job_id}/archive` | — | `application/zip` of referenced PNGs/keyframes and Markdown |
 
-`backend` defaults to `"auto"` on endpoints that accept it, and `device=auto` (the default on `/nobg`) lets `nobg` auto-detect the fastest available accelerator (XPU/CUDA before CPU) without forcing CPU. Client disconnect or task cancellation terminates the whole backend process group (SIGTERM, 2 s grace, then SIGKILL) so no child process is orphaned. An unknown explicit backend returns HTTP 400; an unavailable known backend returns HTTP 503; a failing backend process returns HTTP 502. `lang`, `model`, `language`, `rate`, `pitch`, `device`, `bg_color`, `fg_color`, `bg_threshold`, `fg_threshold`, `strict`, `trim`, `alpha`, `mode`, `pages`, `sampling_mode` and `asr_model` are validated before any backend is invoked. Omitted optional parameters fall back to the live defaults in `schema`; backend-specific options are only forwarded when the selected backend advertises support in `schema.nobg.backends`.
+`backend` defaults to `"auto"` on endpoints that accept it, and `device=auto` (the default on `/nobg`) lets `nobg` auto-detect the fastest available accelerator (XPU/CUDA before CPU) without forcing CPU. Client disconnect or task cancellation terminates the whole backend process group (SIGTERM, 2 s grace, then SIGKILL) so no child process is orphaned. An unknown explicit backend returns HTTP 400; an unavailable known backend returns HTTP 503; a failing backend process returns HTTP 502. `lang`, `model`, `language`, `rate`, `pitch`, `device`, `bg_color`, `fg_color`, `bg_threshold`, `fg_threshold`, `strict`, `trim`, `alpha`, `mode`, `pages`, `sampling_mode`, `asr_model` and `asr_engine` are validated before any backend is invoked. Omitted optional parameters fall back to the live defaults in `schema`; backend-specific options are only forwarded when the selected backend advertises support in `schema.nobg.backends`.
 
 Examples:
 
@@ -205,12 +210,16 @@ curl -X POST http://127.0.0.1:11440/pdf/extract \
 # Download the referenced PNGs + Markdown using the returned job_id
 curl -X POST http://127.0.0.1:11440/pdf/audit -F 'file=@report.pdf'
 
-# Async video digest (202 + polling + zip archive)
+# Async video digest (202 + polling + zip archive), fast hex engine by default
 curl -X POST http://127.0.0.1:11440/video/digest \
   -F 'file=@lecture.mp4' -F 'sampling_mode=scene' \
-  -F 'ocr_keyframes=true' -F 'asr_model=whisper_turbo'
+  -F 'ocr_keyframes=true' -F 'asr_engine=auto'
 curl -s http://127.0.0.1:11440/jobs/<job_id>
 curl -s http://127.0.0.1:11440/jobs/<job_id>/archive -o keyframes.zip
+
+# Or force the full Docling + Whisper pipeline with a specific ASR model
+curl -X POST http://127.0.0.1:11440/video/digest \
+  -F 'file=@lecture.mp4' -F 'asr_engine=docling_whisper' -F 'asr_model=whisper_turbo'
 ```
 
 ## Systemd user service

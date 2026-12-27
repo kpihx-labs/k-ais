@@ -290,7 +290,12 @@ def test_video_digest_lifecycle_and_archive(env):
     response = client.post(
         "/video/digest",
         files={"file": ("lecture.mp4", b"\x00\x00\x00ftyp", "video/mp4")},
-        data={"sampling_mode": "scene", "ocr_keyframes": "true", "asr_model": "whisper_turbo"},
+        data={
+            "sampling_mode": "scene",
+            "ocr_keyframes": "true",
+            "asr_model": "whisper_turbo",
+            "asr_engine": "docling_whisper",
+        },
     )
     assert response.status_code == 202
     queued = response.json()
@@ -329,7 +334,7 @@ def test_video_digest_fixed_without_ocr(env):
     response = client.post(
         "/video/digest",
         files={"file": ("clip.mp4", b"video", "video/mp4")},
-        data={"sampling_mode": "fixed", "ocr_keyframes": "false"},
+        data={"sampling_mode": "fixed", "ocr_keyframes": "false", "asr_engine": "docling_whisper"},
     )
     assert response.status_code == 202
     done = _wait_for_job(client, response.json()["job_id"])
@@ -347,7 +352,7 @@ def test_video_digest_serializes_docling(env):
         response = client.post(
             "/video/digest",
             files={"file": (name, b"video", "video/mp4")},
-            data={"ocr_keyframes": "false"},
+            data={"ocr_keyframes": "false", "asr_engine": "docling_whisper"},
         )
         assert response.status_code == 202
         ids.append(response.json()["job_id"])
@@ -367,7 +372,7 @@ def test_video_digest_failure_and_missing_job(env, monkeypatch: pytest.MonkeyPat
     response = client.post(
         "/video/digest",
         files={"file": ("clip.mp4", b"video", "video/mp4")},
-        data={"ocr_keyframes": "false"},
+        data={"ocr_keyframes": "false", "asr_engine": "docling_whisper"},
     )
     done = _wait_for_job(client, response.json()["job_id"])
     assert done["status"] == "failed"

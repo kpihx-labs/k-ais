@@ -125,6 +125,17 @@ class JobStore:
     def workdir(self, job_id: str) -> Path:
         return self._job_dir(job_id)
 
+    def delete(self, job_id: str) -> bool:
+        """Remove a job directory and its state; return True if it existed."""
+        try:
+            directory = self._job_dir(job_id)
+        except JobNotFoundError:
+            return False
+        if not directory.is_dir():
+            return False
+        shutil.rmtree(directory, ignore_errors=True)
+        return True
+
     def archive_path(self, job_id: str) -> Path:
         return self._job_dir(job_id) / "archive.zip"
 

@@ -24,7 +24,8 @@ tests/
 ├── test_discovery.py  # option schema, cache and optional parameter tests
 ├── test_pdf_video.py  # PDF, video job, archive and TTL tests
 ├── test_nobg_backends.py  # multi-backend discovery and POST /nobg tests
-└── test_auto_and_cancellation.py  # auto-first defaults, process-group and job cancellation tests
+├── test_auto_and_cancellation.py  # auto-first defaults, process-group and job cancellation tests
+└── test_chunked_upload_and_hex.py  # 1 MiB disk streaming, 413 caps and hex/auto ASR engine tests
 ```
 
 ## Rules
@@ -35,5 +36,6 @@ tests/
 - Never use `shell=True`; always pass argument lists to subprocesses.
 - Image generation and editing share one `asyncio.Semaphore(1)` so the underlying daemon's auto-start and idle watchdog own VRAM lifecycle; Docling PDF-rich and video runs share a separate `asyncio.Semaphore(1)` for XPU serialization.
 - Always export images with `--image-export-mode referenced` (never `embedded` base64).
+- Stream file uploads to disk in 1 MiB chunks with hard caps (`K_AIS_MAX_UPLOAD_MB` default 100, `K_AIS_MAX_VIDEO_MB` default 500), returning HTTP 413 and deleting partial files immediately.
 - Spawn backend CLIs in their own process group and terminate the whole group (SIGTERM -> 2s -> SIGKILL) on client disconnect, timeout or cancellation; never force `device=cpu` in defaults — `auto` lets backends select the best accelerator.
 - Remain agnostic: no personal names, accounts, handles or machine paths in code, tests or docs (author/license metadata excluded).

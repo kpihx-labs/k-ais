@@ -267,20 +267,26 @@ CAPABILITY_GUIDANCE: dict[str, dict[str, Any]] = {
         ],
     },
     "video": {
-        "summary": "Async video digest via Docling: sampled keyframes, optional Tesseract keyframe OCR and Whisper ASR transcript.",
+        "summary": (
+            "Async video digest with fast local hex ASR (ffmpeg + Orukeet) or the full "
+            "Docling VideoPipeline + Whisper: sampled keyframes, optional Tesseract OCR and Markdown archive."
+        ),
         "when_to_use": (
-            "Extract Markdown, VTT transcript and keyframe PNGs from lectures, demos or "
-            "meetings; use sampling_mode=scene for slide-heavy videos and fixed for steady cadence."
+            "Extract Markdown, transcript and keyframe PNGs from lectures, demos or "
+            "meetings; asr_engine=auto picks ultra-fast hex when available, else docling_whisper. "
+            "Use sampling_mode=scene for slide-heavy videos and fixed for steady cadence."
         ),
         "limitations": (
-            "Requires docling (and tesseract for ocr_keyframes); XPU/CPU-heavy work is "
-            "serialized with rich PDF extraction. ASR quality depends on audio and cached weights."
+            "hex requires hex + ffmpeg; docling_whisper requires docling (and cached Whisper weights); "
+            "both need tesseract for ocr_keyframes. Docling XPU/CPU-heavy work is serialized with rich PDF extraction."
         ),
-        "speed_hint": "~30s-5min+ depending on duration, sampling and ASR model",
+        "speed_hint": "~5-15s (hex) / ~30s-5min+ (docling_whisper)",
         "tips": [
             "POST /video/digest returns HTTP 202 with job_id and poll_url; poll GET /jobs/{job_id} until completed or failed.",
             "Jobs, results and zip archives expire after 1 hour (3600 s TTL); download the archive before expiry.",
             "Set ocr_keyframes=false to skip Tesseract when keyframes contain little text.",
+            "asr_engine=auto (default) chooses hex when hex + ffmpeg are installed, else docling_whisper; see schema.asr_engine_metadata.",
+            "asr_model applies only to docling_whisper; hex uses its installed/selected local model (K_AIS_HEX_MODEL override).",
         ],
     },
     "nobg": {
@@ -329,6 +335,60 @@ PDF_AUDIT_GUIDANCE: dict[str, str] = {
     "when_to_use": "Decide between fast, ocr and rich extraction; inspect embedded fonts and page count.",
     "limitations": "Heuristic only; performs no OCR or layout reconstruction.",
     "speed_hint": "~0.2-1s",
+}
+
+ASR_ENGINE_IDS: tuple[str, ...] = ("auto", "hex", "docling_whisper")
+
+VIDEO_ASR_ENGINE_GUIDANCE: dict[str, dict[str, str]] = {
+    "auto": {
+        "label": "Auto (fast hex when available, else Docling)",
+        "description": (
+            "Selects 'hex' when both hex and ffmpeg are installed; otherwise falls back "
+            "to the full Docling VideoPipeline + Whisper ASR."
+        ),
+        "when_to_use": (
+            "Default choice: get ultra-fast local transcription on hosts with hex, "
+            "while remaining compatible with Docling-only hosts."
+        ),
+        "limitations": (
+            "The effective engine depends on live binary availability; asr_model is "
+            "only forwarded to docling_whisper."
+        ),
+        "speed_hint": "~5-15s (hex) / ~30s-5min+ (docling_whisper)",
+    },
+    "hex": {
+        "label": "hex · Fast local Orukeet ASR + ffmpeg keyframes",
+        "description": (
+            "Extracts a 16 kHz mono WAV with ffmpeg, transcribes it locally with hex "
+            "(Orukeet), samples scene or fixed-interval PNG keyframes with ffmpeg and "
+            "optionally OCRs them with Tesseract into a Markdown digest and zip archive."
+        ),
+        "when_to_use": (
+            "Fast digests of lectures, demos and screen recordings when a quick "
+            "transcript plus visual keyframe overview is enough."
+        ),
+        "limitations": (
+            "Requires hex and ffmpeg; no timestamped VTT or Whisper model choice; "
+            "uses the installed/selected hex model (or K_AIS_HEX_MODEL)."
+        ),
+        "speed_hint": "~5-15s for a 1-minute video (ultra-fast)",
+    },
+    "docling_whisper": {
+        "label": "Docling VideoPipeline + Whisper ASR",
+        "description": (
+            "Full Docling video conversion producing a timestamped VTT transcript, "
+            "Whisper ASR, referenced PNG keyframes, optional Tesseract OCR and zip archive."
+        ),
+        "when_to_use": (
+            "Timestamped transcripts, explicit asr_model selection and full "
+            "Docling document structure."
+        ),
+        "limitations": (
+            "Heavier XPU/CPU pipeline serialized with rich PDF extraction; requires "
+            "docling and cached Whisper weights."
+        ),
+        "speed_hint": "~30s-5min+ depending on duration, sampling and ASR model",
+    },
 }
 
 VIDEO_SAMPLING_GUIDANCE: dict[str, dict[str, str]] = {
@@ -863,8 +923,26 @@ def _video_schema(environment: Mapping[str, str], flags: Mapping[str, Any]) -> d
                 if candidate in ASR_MODEL_IDS and candidate not in discovered:
                     discovered.append(candidate)
     default_model = discovered[0] if discovered else ("whisper_turbo" if flags.get("video_asr") else None)
+    hex_ready = bool(flags.get("video_hex_asr"))
+    docling_ready = bool(flags.get("video_docling_asr"))
+    availability = {
+        "hex": hex_ready,
+        "docling_whisper": docling_ready,
+    }
+    engines = [
+        engine
+        for engine in ASR_ENGINE_IDS
+        if engine == "auto" or availability.get(engine, False)
+    ]
+    engine_metadata = {
+        engine: {**copy.deepcopy(VIDEO_ASR_ENGINE_GUIDANCE[engine]), "available": availability.get(engine, True)}
+        for engine in ASR_ENGINE_IDS
+    }
     return {
         "guidance": _guidance("video"),
+        "asr_engines": engines,
+        "asr_engine_metadata": engine_metadata,
+        "default_asr_engine": "auto",
         "asr_models": discovered,
         "asr_model_metadata": copy.deepcopy(ASR_MODEL_GUIDANCE),
         "default_asr_model": default_model,
