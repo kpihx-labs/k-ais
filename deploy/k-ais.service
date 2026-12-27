@@ -1,0 +1,19 @@
+# Agnostic systemd user unit template for k-ais.
+# Copy to ~/.config/systemd/user/k-ais.service and adjust only if needed.
+[Unit]
+Description=Local AI microservice (k-ais)
+After=network.target
+
+[Service]
+Type=simple
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+# Optional backend overrides (binary paths, piper model, etc.):
+EnvironmentFile=-%h/.config/k-ais/env
+ExecStart=%h/.local/bin/k-ais serve --host 127.0.0.1 --port 11440
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

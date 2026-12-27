@@ -1,0 +1,35 @@
+[project]
+name = "k-ais"
+version = "0.1.0"
+description = "Agnostic local AI microservice exposing speech, text, OCR, detection and image backends over HTTP"
+readme = "README.md"
+license = "BUSL-1.1"
+authors = [
+    { name = "KpihX", email = "kapoivha@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168.5",
+    "httpx>=0.29.0",
+    "pydantic>=2.14.4",
+    "python-multipart>=0.0.37",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[project.scripts]
+k-ais = "k_ais.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.10.3,<0.11.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "k_ais"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

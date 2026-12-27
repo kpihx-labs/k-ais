@@ -1,0 +1,147 @@
+"""Live discovery of local AI CLI backends via PATH and environment overrides.
+
+No secrets or environment dumps leave this module: the reported capability map
+contains only backend names, booleans, executable paths and sanitized versions.
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+import re
+import shutil
+import subprocess
+from typing import Any, Mapping
+
+# Preference order defines what "auto" picks in each category.
+CATEGORIES: dict[str, tuple[str, ...]] = {
+    "stt": ("hex", "whisper"),
+    "tts": ("edge-tts", "piper"),
+    "ocr": ("tesseract", "docling"),
+    "nobg": ("nobg",),
+    "detect": ("uncanny",),
+    "image": ("confyui",),
+}
+
+# Optional explicit binary overrides; checked before PATH lookup.
+TOOL_ENV_KEYS: dict[str, str] = {
+    "hex": "K_AIS_HEX_BIN",
+    "whisper": "K_AIS_WHISPER_BIN",
+    "edge-tts": "K_AIS_EDGE_TTS_BIN",
+    "piper": "K_AIS_PIPER_BIN",
+    "tesseract": "K_AIS_TESSERACT_BIN",
+    "docling": "K_AIS_DOCLING_BIN",
+    "nobg": "K_AIS_NOBG_BIN",
+    "uncanny": "K_AIS_UNCANNY_BIN",
+    "confyui": "K_AIS_CONFYUI_BIN",
+}
+
+_VERSION_RE = re.compile(r"\b\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\b")
+_PROBE_TIMEOUT = 3.0
+
+
+class BackendError(Exception):
+    """Base class for backend selection and execution failures."""
+
+
+class UnsupportedBackendError(BackendError):
+    """Requested backend is not valid for the category."""
+
+
+class BackendUnavailableError(BackendError):
+    """Requested backend (or auto choice) is not installed."""
+
+
+class BackendExecutionError(BackendError):
+    """Backend subprocess failed or timed out."""
+
+
+def _probe_version(path: str) -> str | None:
+    """Return a sanitized version token, or None if the CLI does not expose one."""
+    for flag in ("--version", "-V", "--help"):
+        try:
+            result = subprocess.run(
+                [path, flag],
+                capture_output=True,
+                text=True,
+                timeout=_PROBE_TIMEOUT,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        output = f"{result.stdout}\n{result.stderr}"
+        match = _VERSION_RE.search(output)
+        if match:
+            return match.group(0)[:64]
+    return None
+
+
+def _resolve_path(tool: str, env: Mapping[str, str], search_path: str) -> str | None:
+    override = env.get(TOOL_ENV_KEYS[tool])
+    if override:
+        return override if os.path.isfile(override) and os.access(override, os.X_OK) else None
+    return shutil.which(tool, path=search_path)
+
+
+def scan_capabilities(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Probe all known backends fresh and build the live capability map."""
+    environment = os.environ if env is None else env
+    extra = [p for p in environment.get("K_AIS_EXTRA_PATH", "").split(os.pathsep) if p]
+    search_path = os.pathsep.join([*extra, environment.get("PATH", "")])
+
+    tools: dict[str, dict[str, dict[str, Any]]] = {}
+    available: list[str] = []
+    for category, backends in CATEGORIES.items():
+        tools[category] = {}
+        for backend in backends:
+            path = _resolve_path(backend, environment, search_path)
+            is_available = path is not None
+            if is_available:
+                available.append(backend)
+            tools[category][backend] = {
+                "available": is_available,
+                "path": path,
+                "version": _probe_version(path) if path else None,
+            }
+
+    auto = {
+        category: next((b for b in backends if tools[category][b]["available"]), None)
+        for category, backends in CATEGORIES.items()
+    }
+    return {"auto": auto, "tools": tools, "available": available}
+
+
+class CapabilityRegistry:
+    """Owns the current capability snapshot and backend resolution rules."""
+
+    def __init__(self, env: Mapping[str, str] | None = None) -> None:
+        self._env = env
+        self._snapshot: dict[str, Any] = scan_capabilities(env)
+
+    def refresh(self) -> dict[str, Any]:
+        self._snapshot = scan_capabilities(self._env)
+        return self.snapshot()
+
+    def snapshot(self) -> dict[str, Any]:
+        return copy.deepcopy(self._snapshot)
+
+    def resolve(self, category: str, requested: str = "auto") -> str:
+        if category not in CATEGORIES:
+            raise UnsupportedBackendError(f"Unknown backend category: {category}")
+        if requested == "auto":
+            selected = self._snapshot["auto"][category]
+            if selected is None:
+                raise BackendUnavailableError(f"No {category} backend is available")
+            return selected
+        if requested not in CATEGORIES[category]:
+            raise UnsupportedBackendError(f"Unsupported {category} backend: {requested}")
+        if not self._snapshot["tools"][category][requested]["available"]:
+            raise BackendUnavailableError(f"Backend not available: {requested}")
+        return requested
+
+    def path(self, backend: str) -> str:
+        for category_backends in self._snapshot["tools"].values():
+            info = category_backends.get(backend)
+            if info is not None and info["available"] and info["path"]:
+                return str(info["path"])
+        raise BackendUnavailableError(f"Backend not available: {backend}")
